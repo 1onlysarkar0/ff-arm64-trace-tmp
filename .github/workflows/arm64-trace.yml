@@ -400,7 +400,7 @@ jobs:
             if kill -0 "$fpid" 2>/dev/null; then alive=1; fi
             local apppid=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' || true)
             echo "META|attempt mode=$mode pid=$fpid alive=$alive started=$started ready=$ready app_pid=$apppid elapsed_s=$((SECONDS-t0)) raw_size=$(wc -c < "$log" 2>/dev/null | tr -d ' ' || echo 0)"
-            grep -E '^TRACE\|(HOST|START|SYS|HOOKS|IL2CPP|GGP_BASE|ERR)|JSERR' "$log" 2>/dev/null | head -18 || true
+            grep -E '^TRACE\|(HOST|START|SYS|HOOKS|IL2CPP|GGP_BASE|ERR)|JSERR' "$log" 2>/dev/null | head -28 || true
             if [ "$started" = "1" ] && [ "$ready" = "1" ] && [ "$alive" = "1" ] && [ -n "$apppid" ]; then
               return 0
             fi
@@ -429,7 +429,7 @@ jobs:
             echo "META|spawn_attempt_failed=$attempt mode=$MODE"
             cp "$RAW_LOG" "/tmp/frida_spawn_${attempt}.log" 2>/dev/null || true
             echo "META|spawn_fail_log_tail:"
-            grep -E '^TRACE\|(HOST|START|ERR)|JSERR' "$RAW_LOG" 2>/dev/null | tail -8 | cut -c1-220 || true
+            grep -E '^TRACE\|(HOST|START|SYS|ERR)|JSERR' "$RAW_LOG" 2>/dev/null | tail -16 | cut -c1-220 || true
             echo "META|logcat_crash_after_spawn:"
             adb logcat -d -b crash -t 60 2>/dev/null | tr -d '\r' | cut -c1-260 || true
             echo "META|logcat_main_filtered:"
@@ -438,7 +438,6 @@ jobs:
             adb shell tail -20 /data/local/tmp/fs.log 2>/dev/null | tr -d '\r' | cut -c1-240 || true
             echo "META|ps_frida_app:"
             adb shell "ps -A | grep -E 'frida|freefire'" 2>/dev/null | tr -d '\r' | head -8 || true
-            restart_frida
             sleep 2
           done
           if [ "$SUCCESS" != "1" ]; then

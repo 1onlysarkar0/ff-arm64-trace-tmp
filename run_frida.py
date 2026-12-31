@@ -2,16 +2,13 @@
 """Host-side Frida launcher for trace_arm64_ggp.js.
 
 Modes (FRIDA_MODE env):
-  spawn_extend (default) try to attach to system_server and load
-                       extend_ams_timeout.js to extend the AMS start timeout;
-                       the hook is non-fatal: on any failure print hook_fail
-                       and continue to a fast spawn without the hook. After the
-                       hook attempt frida-server is restarted so the device
-                       connection is clean for the real trace. Then spawn the
-                       target app (suspended), attach (with retry), resume,
+  spawn_extend (default) attach to system_server and keep extend_ams_timeout.js
+                       loaded (same frida-server connection, NO restart) so AMS
+                       uses the 1200s wrapper timeout for the target app; then
+                       spawn the target app (suspended), attach (with retry),
+                       resume, load script. Hook failure is non-fatal.
+  spawn                spawn app suspended, attach (with retry), resume,
                        load script.
-  spawn                spawn app suspended, attach (with retry), load script,
-                       resume.
   attach               force-stop + launch app via adb monkey, poll pidof,
                        attach, load script, keep session live (no resume).
 
@@ -131,11 +128,11 @@ def launch_attach(dev):
 
 
 def attach_ams_timeout_hook(dev, t0):
-    """Best-effort: attach to system_server and load extend_ams_timeout.js.
+    """Attach to system_server and load extend_ams_timeout.js.
 
-    Always returns (None, None); any session is detached before returning so it
-    can never destabilize the later trace session. Prints compact TRACE|SYS
-    lines. Non-fatal.
+    Returns (session, script) on success; the caller MUST keep the references
+    alive for the lifetime of the host process so the AMS hook stays installed.
+    Prints compact TRACE|SYS lines. Non-fatal.
     """
     try:
         r = adb("shell", "pidof", "system_server", timeout=10)
@@ -172,12 +169,22 @@ def attach_ams_timeout_hook(dev, t0):
 
         def on_ams_message(message, data):
             try:
-                if message.get("type") == "log":
+                mtype = message.get("type")
+                if mtype == "log":
                     s = str(message.get("payload", ""))
-                    print("TRACE|SYS|" + s, flush=True)
+                    line = ("TRACE|" + s) if s.startswith("SYS|") else ("TRACE|SYS|" + s)
+                    print(line, flush=True)
                     if "SYS|AMS_HOOK_READY" in s:
                         ready["flag"] = True
-                elif message.get("type") == "error":
+                elif mtype == "send":
+                    payload = message.get("payload", "")
+                    if isinstance(payload, dict) and payload.get("type") == "sys":
+                        s = str(payload.get("msg", ""))
+                        line = ("TRACE|" + s) if s.startswith("SYS|") else ("TRACE|SYS|" + s)
+                        print(line, flush=True)
+                        if "SYS|AMS_HOOK_READY" in s:
+                            ready["flag"] = True
+                elif mtype == "error":
                     print("TRACE|SYS|JSERR=" + str(message.get("description", ""))[:200], flush=True)
             except Exception:
                 pass
@@ -232,11 +239,14 @@ def main():
     dev = frida.get_usb_device(timeout=45)
     print("TRACE|HOST|device=" + str(dev.id) + " name=" + str(dev.name) + " elapsed=%.1f" % (now() - t0), flush=True)
 
+    ams_session = None
+    ams_script = None
     if MODE == "spawn_extend":
-        attach_ams_timeout_hook(dev, t0)
-        # Best-effort AMS hook uses the SAME frida device/connection (no
-        # frida-server restart / device reconnect) so attach-to-app keeps
-        # working exactly like the proven baseline spawn mode.
+        # Keep these references alive for the whole trace: dropping them would
+        # detach/unload the system_server hook before the target app starts.
+        ams_session, ams_script = attach_ams_timeout_hook(dev, t0)
+        # Uses the SAME frida device/connection (no frida-server restart /
+        # device reconnect) so attach-to-app keeps working like baseline spawn.
 
     detached = {"flag": False}
     stop = {"flag": False}
