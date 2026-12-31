@@ -367,8 +367,7 @@ jobs:
           set +x
           set +e
           export FRIDA_SCRIPT=trace_arm64_ggp.js
-          adb shell setprop wrap.com.dts.freefiremax 1 >/dev/null 2>&1 || true
-          echo "META|wrap_prop=$(adb shell getprop wrap.com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)"
+          export FRIDA_MODE=spawn_extend
           echo "META|cpu_cores=$(adb shell nproc 2>/dev/null | tr -d '\r' || true) load=$(adb shell cat /proc/loadavg 2>/dev/null | tr -d '\r' | cut -c1-80 || true)"
           restart_frida() {
             adb shell "pkill frida-server" >/dev/null 2>&1 || true
@@ -389,27 +388,20 @@ jobs:
             nohup env FRIDA_MODE="$mode" /tmp/fvenv/bin/python run_frida.py > "$log" 2>&1 < /dev/null &
             local fpid=$!
             echo "$fpid" > /tmp/frida.pid
-            local started=0 resumed=0
-            for i in $(seq 1 50); do
-              if grep -qE '^TRACE\|HOST\|(resumed|attach_mode_no_resume)' "$log" 2>/dev/null; then resumed=1; started=1; break; fi
+            local started=0 ready=0
+            for i in $(seq 1 60); do
+              if grep -qE '^TRACE\|HOST\|ready' "$log" 2>/dev/null; then ready=1; started=1; break; fi
               if grep -q '^TRACE|START' "$log" 2>/dev/null; then started=1; fi
               if ! kill -0 "$fpid" 2>/dev/null; then break; fi
               sleep 2
             done
-            if [ "$resumed" = "1" ]; then
-              for i in $(seq 1 8); do
-                sleep 2
-                if ! kill -0 "$fpid" 2>/dev/null; then break; fi
-                local cur=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' || true)
-                if [ -z "$cur" ]; then break; fi
-              done
-            fi
+            sleep 3
             local alive=0
             if kill -0 "$fpid" 2>/dev/null; then alive=1; fi
             local apppid=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' || true)
-            echo "META|attempt mode=$mode pid=$fpid alive=$alive started=$started resumed=$resumed app_pid=$apppid elapsed_s=$((SECONDS-t0)) raw_size=$(wc -c < "$log" 2>/dev/null | tr -d ' ' || echo 0)"
-            grep -E '^TRACE\|(HOST|START|HOOKS|IL2CPP|GGP_BASE|ERR)|JSERR' "$log" 2>/dev/null | head -18 || true
-            if [ "$started" = "1" ] && [ "$resumed" = "1" ] && [ "$alive" = "1" ] && [ -n "$apppid" ]; then
+            echo "META|attempt mode=$mode pid=$fpid alive=$alive started=$started ready=$ready app_pid=$apppid elapsed_s=$((SECONDS-t0)) raw_size=$(wc -c < "$log" 2>/dev/null | tr -d ' ' || echo 0)"
+            grep -E '^TRACE\|(HOST|START|SYS|HOOKS|IL2CPP|GGP_BASE|ERR)|JSERR' "$log" 2>/dev/null | head -18 || true
+            if [ "$started" = "1" ] && [ "$ready" = "1" ] && [ "$alive" = "1" ] && [ -n "$apppid" ]; then
               return 0
             fi
             kill "$fpid" 2>/dev/null || true
@@ -419,7 +411,7 @@ jobs:
             return 1
           }
           SUCCESS=0
-          for attempt in 1 2 3; do
+          for attempt in 1 2; do
             PSF=$(adb shell "ps -A 2>/dev/null | grep frida-server" 2>/dev/null | tr -d '\r' | head -1 || true)
             if [ -z "$PSF" ]; then restart_frida; fi
             adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
@@ -427,33 +419,28 @@ jobs:
             : > "$RAW_LOG"
             adb logcat -c >/dev/null 2>&1 || true
             echo "META|spawn_attempt=$attempt begin"
-            if run_attempt spawn "$RAW_LOG"; then
+            MODE="spawn_extend"
+            if [ "$attempt" -eq 2 ]; then MODE="spawn"; fi
+            if run_attempt "$MODE" "$RAW_LOG"; then
               SUCCESS=1
-              echo "META|spawn_attempt_ok=$attempt"
+              echo "META|spawn_attempt_ok=$attempt mode=$MODE"
               break
             fi
-            echo "META|spawn_attempt_failed=$attempt"
+            echo "META|spawn_attempt_failed=$attempt mode=$MODE"
             cp "$RAW_LOG" "/tmp/frida_spawn_${attempt}.log" 2>/dev/null || true
             echo "META|spawn_fail_log_tail:"
             grep -E '^TRACE\|(HOST|START|ERR)|JSERR' "$RAW_LOG" 2>/dev/null | tail -8 | cut -c1-220 || true
             echo "META|logcat_crash_after_spawn:"
-            adb logcat -d -b crash -t 40 2>/dev/null | tr -d '\r' | cut -c1-260 || true
+            adb logcat -d -b crash -t 60 2>/dev/null | tr -d '\r' | cut -c1-260 || true
+            echo "META|logcat_main_filtered:"
+            adb logcat -d -t 400 2>/dev/null | grep -E 'ActivityManager|ActivityTaskManager|am_proc_start|am_proc_died|am_kill|Fatal signal|FATAL EXCEPTION|Abort message|lmkd|failed to attach|start timeout|Killing [0-9]+:com\.dts\.freefiremax|Process com\.dts\.freefiremax|Frida|frida' | tail -60 | tr -d '\r' | cut -c1-260 || true
+            echo "META|fs_log_tail:"
+            adb shell tail -20 /data/local/tmp/fs.log 2>/dev/null | tr -d '\r' | cut -c1-240 || true
+            echo "META|ps_frida_app:"
+            adb shell "ps -A | grep -E 'frida|freefire'" 2>/dev/null | tr -d '\r' | head -8 || true
             restart_frida
             sleep 2
           done
-          if [ "$SUCCESS" != "1" ]; then
-            echo "META|spawn_all_failed_trying_attach"
-            restart_frida
-            adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
-            : > "$RAW_LOG"
-            adb logcat -c >/dev/null 2>&1 || true
-            if run_attempt attach "$RAW_LOG"; then
-              SUCCESS=1
-              echo "META|attach_attempt_ok=1"
-            else
-              echo "META|attach_attempt_failed"
-            fi
-          fi
           if [ "$SUCCESS" != "1" ]; then
             echo "META|frida_start_missing:"
             tail -20 "$RAW_LOG" 2>/dev/null | cut -c1-240 || true
@@ -464,7 +451,7 @@ jobs:
             echo "META|logcat_crash:"
             adb logcat -d -b crash -t 80 2>/dev/null | tr -d '\r' | cut -c1-260 || true
             echo "META|logcat_main:"
-            adb logcat -d -t 1200 2>/dev/null | grep -E 'Frida|frida|freefire|Fatal signal|FATAL EXCEPTION|Abort message|lmkd|am_proc_died|am_kill|ANR in' | tail -30 | tr -d '\r' | cut -c1-220 || true
+            adb logcat -d -t 1200 2>/dev/null | grep -E 'com\.dts\.freefiremax|freefire|Fatal signal|FATAL EXCEPTION|Abort message|lmkd|am_proc_died|am_kill|ANR in|Frida|frida' | tail -30 | tr -d '\r' | cut -c1-220 || true
             echo "META|tombstones:"
             adb shell "ls -l /data/tombstones 2>/dev/null | tail -3" 2>/dev/null | tr -d '\r' || true
             exit 1
@@ -503,7 +490,6 @@ jobs:
           echo "META|ispatched32=$(grep -E 'ISPATCHED\|id=0x32 ' "$RAW" 2>/dev/null | tail -3 | tr '\n' ';' | cut -c1-300 || true)"
           echo "META|ispatched3f=$(grep -E 'ISPATCHED\|id=0x3f ' "$RAW" 2>/dev/null | tail -3 | tr '\n' ';' | cut -c1-300 || true)"
           echo "META|last_tick=$(grep -E '^SUMMARY\|tick' "$RAW" 2>/dev/null | tail -1 | cut -c1-300 || true)"
-          echo "META|wrap_prop=$(adb shell getprop wrap.com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)"
           echo "META|focus=$(adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr '\n' ' ' | cut -c1-260 || true)"
           echo "META|errors:"
           grep -E '^TRACE\|(ERR|JSERR|HOST\|fatal)' "$RAW" 2>/dev/null | head -12 | cut -c1-240 || true

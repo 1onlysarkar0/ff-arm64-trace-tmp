@@ -28,11 +28,17 @@ const CFG = {
   GGP_JNI_ONLOAD: 0x4db50,
   SUMMARY_MS: 5000,
   MAX_SYS_RING: 40,
+  PROBE_MS: 3000,
+  MAX_MMAP_LOG: 40,
+  BACKTRACE_FRAMES: 12,
 };
 
 const MAGIC94 = [0x2a, 0xab, 0x07, 0x4f];
 const MAGIC_GGRE = [0x47, 0x47, 0x52, 0x45];
+const MAGIC_GGRE_TAIL = [0x01, 0x01, 0x01, 0x00];
 const MAGIC_KQSH_ASCII = "KqsH";
+
+const PROT_EXEC = 0x4;
 
 const state = {
   arch: Process.arch,
@@ -45,11 +51,12 @@ const state = {
   hookedGgp: false,
   hookedDlopen: false,
   hookedSystem: false,
+  hookedMmap: false,
   modulesSeen: {},
   counts: {
     tag94: 0, tag108: 0, sym86: 0, sym87: 0, release69: 0,
     isPatched: 0, getPatch: 0, patchedTail94: 0, patchedTail108: 0,
-    resolver: 0, dlopenTarget: 0,
+    resolver: 0, dlopenTarget: 0, mmapExec: 0,
   },
   sym86Ops: {},
   sym87Ops: {},
@@ -58,6 +65,9 @@ const state = {
   magicHits: [],
   execRangesSeen: {},
   sysRing: [],
+  mmapLogCount: 0,
+  tag94Hit: false,
+  tag108Hit: false,
 };
 
 /* ---------------- byte helpers ---------------- */
@@ -131,7 +141,7 @@ function classifyPtr(addr) {
     nativeLen: -1, nativePrefixHex: "-", nativePrefixAscii: "-",
     il2StrLen: -1, il2StrHead4: "-",
     arrLen: -1, arrPrefixHex: "-", arrPrefixAscii: "-",
-    magic94: false, magicGGRE: false, magicKqsH: false,
+    magic94: false, magicGGRE: false, magicGGREFull: false, magicKqsH: false,
   };
   try {
     if (!addr || addr.isNull()) { out.kind = "null"; return out; }
@@ -139,16 +149,23 @@ function classifyPtr(addr) {
     if (!b) { out.kind = "unreadable"; return out; }
     out.hdr = hex(b, 0x18);
 
-    // (1) native [u32 len][data...]
+    // (1) native [u32 len][data...]; prefix reads capped at 8 bytes
     const n = u32le(b, 0);
     if (n > 0 && n <= 0x400000) {
-      const d = readU8(addr.add(4), Math.min(16, n));
+      const d = readU8(addr.add(4), Math.min(8, n));
       if (d) {
         out.nativeLen = n;
         out.nativePrefixHex = hex(d, 8);
         out.nativePrefixAscii = ascii(d, 8);
         if (startsWith(d, MAGIC94)) out.magic94 = true;
-        if (startsWith(d, MAGIC_GGRE)) out.magicGGRE = true;
+        if (startsWith(d, MAGIC_GGRE)) {
+          out.magicGGRE = true;
+          if (d.length >= 8 &&
+              d[4] === MAGIC_GGRE_TAIL[0] && d[5] === MAGIC_GGRE_TAIL[1] &&
+              d[6] === MAGIC_GGRE_TAIL[2] && d[7] === MAGIC_GGRE_TAIL[3]) {
+            out.magicGGREFull = true;
+          }
+        }
         if (startsWith(d, [0x4b, 0x71, 0x73, 0x48])) out.magicKqsH = true;
       }
     }
@@ -181,13 +198,20 @@ function classifyPtr(addr) {
       let el = null;
       try { el = addr.add(0x20).readPointer(); } catch (e) { el = null; }
       if (el && !el.isNull()) {
-        const d = readU8(el, Math.min(16, alen));
+        const d = readU8(el, Math.min(8, alen));
         if (d) {
           out.arrLen = alen;
           out.arrPrefixHex = hex(d, 8);
           out.arrPrefixAscii = ascii(d, 8);
           if (startsWith(d, MAGIC94)) out.magic94 = true;
-          if (startsWith(d, MAGIC_GGRE)) out.magicGGRE = true;
+          if (startsWith(d, MAGIC_GGRE)) {
+            out.magicGGRE = true;
+            if (d.length >= 8 &&
+                d[4] === MAGIC_GGRE_TAIL[0] && d[5] === MAGIC_GGRE_TAIL[1] &&
+                d[6] === MAGIC_GGRE_TAIL[2] && d[7] === MAGIC_GGRE_TAIL[3]) {
+              out.magicGGREFull = true;
+            }
+          }
           if (startsWith(d, [0x4b, 0x71, 0x73, 0x48])) out.magicKqsH = true;
           if (out.kind === "unknown") out.kind = "il2cpp_array";
         }
@@ -207,14 +231,22 @@ function fmtClassify(c) {
   if (c.nativeLen > 0) s += " nativeLen=" + c.nativeLen + " nativePrefixHex=" + c.nativePrefixHex + " nativePrefixAscii=" + c.nativePrefixAscii;
   if (c.il2StrLen > 0) s += " il2StrLen=" + c.il2StrLen + " il2StrHead4=" + c.il2StrHead4;
   if (c.arrLen > 0) s += " arrLen=" + c.arrLen + " arrPrefixHex=" + c.arrPrefixHex + " arrPrefixAscii=" + c.arrPrefixAscii;
-  s += " m94=" + (c.magic94 ? 1 : 0) + " mGGRE=" + (c.magicGGRE ? 1 : 0) + " mKqsH=" + (c.magicKqsH ? 1 : 0);
+  s += " m94=" + (c.magic94 ? 1 : 0) + " mGGRE=" + (c.magicGGRE ? 1 : 0) + " mGGREFull=" + (c.magicGGREFull ? 1 : 0) + " mKqsH=" + (c.magicKqsH ? 1 : 0);
   return s;
 }
 function isMagic94(c) {
-  return !!c && (c.magic94 || c.magicKqsH || (c.il2StrLen === 92 && c.il2StrHead4 === MAGIC_KQSH_ASCII) || c.nativeLen === 68 || c.arrLen === 68);
+  if (!c) return false;
+  const hasBytes = c.magic94 || c.magicKqsH;
+  const lenOk = (c.nativeLen === 68 || c.nativeLen === 92 ||
+                 c.arrLen === 68 || c.arrLen === 92 ||
+                 c.il2StrLen === 92);
+  return hasBytes && lenOk;
 }
 function isMagic108(c) {
-  return !!c && (c.magicGGRE || (c.arrLen >= 600 && c.arrLen <= 1024) || (c.nativeLen >= 600 && c.nativeLen <= 1024));
+  if (!c) return false;
+  const lenOk = (c.nativeLen >= 672 && c.nativeLen <= 683) ||
+                (c.arrLen >= 672 && c.arrLen <= 683);
+  return c.magicGGREFull && lenOk;
 }
 
 /* ---------------- executable maps / module probes ---------------- */
@@ -340,6 +372,57 @@ function hookDlopen() {
   } catch (e) {}
 }
 
+/* ---------------- mmap/mmap64 PROT_EXEC hooks ---------------- */
+function hookMmap() {
+  if (state.hookedMmap) return;
+  try {
+    const libc = Process.findModuleByName("libc.so");
+    if (!libc) return;
+    const names = ["mmap", "mmap64"];
+    let n = 0;
+    for (let i = 0; i < names.length; i++) {
+      const s = names[i];
+      let a = null;
+      try { a = libc.findExportByName(s); } catch (e) {}
+      if (!a) continue;
+      n++;
+      try {
+        Interceptor.attach(a, {
+          onEnter: function (args) {
+            try {
+              this.len = args[1];
+              this.prot = args[3];
+              this.fd = args[4];
+            } catch (e) {}
+          },
+          onLeave: function (rv) {
+            try {
+              if (!this.prot) return;
+              const prot = this.prot.toInt32() >>> 0;
+              if ((prot & PROT_EXEC) === 0) return;
+              const len = this.len ? (this.len.toInt32() >>> 0) : 0;
+              const m = Process.findModuleByAddress(rv);
+              let fname = "anon";
+              try {
+                const f = this.fd ? (this.fd.toInt32() >>> 0) : -1;
+                fname = f < 0 ? "anon" : "fd=" + f;
+              } catch (e) {}
+              if (state.mmapLogCount >= CFG.MAX_MMAP_LOG) return;
+              state.mmapLogCount++;
+              state.counts.mmapExec++;
+              log("TRACE|MMAP_EXEC|" + s + "|addr=" + rv + " len=0x" + len.toString(16) + " prot=" + prot + " file=" + fname + " mod=" + modTag(rv));
+            } catch (e) {}
+          }
+        });
+      } catch (e) {
+        log("TRACE|ERR|mmap_hook|" + s + " " + String(e));
+      }
+    }
+    state.hookedMmap = (n > 0);
+    log("TRACE|HOOKS|mmap_exec=" + n);
+  } catch (e) {}
+}
+
 /* ---------------- system syscall ring ---------------- */
 function hookSystem() {
   if (state.hookedSystem) return;
@@ -420,8 +503,10 @@ function installIl2cppHooks(base) {
     this.logIt = (this.id === 0x32 || this.id === 0x3f || state.counts.getPatch <= 80);
     if (this.logIt) log("TRACE|GETPATCH|id=0x" + this.id.toString(16));
   }, function (rv) {
-    if (!this.logIt) return;
-    log("TRACE|GETPATCH_RET|id=0x" + this.id.toString(16) + " x0=" + rv + " mod=" + modTag(rv));
+    try {
+      if (!this.logIt) return;
+      log("TRACE|GETPATCH_RET|id=0x" + this.id.toString(16) + " x0=" + rv + " mod=" + modTag(rv));
+    } catch (e) {}
   });
 
   // patched tails (should NOT be called if guards 0x32/0x3f unpatched)
@@ -429,23 +514,38 @@ function installIl2cppHooks(base) {
     state.counts.patchedTail94++;
     log("TRACE|ENTER|PATCHED_TAIL_94|w0=0x" + a32(args, 0).toString(16) + " x1=" + args[1] + " x2=" + args[2]);
   }, function (rv) {
-    const c = classifyPtr(rv);
-    log("TRACE|LEAVE|PATCHED_TAIL_94|" + fmtClassify(c));
+    try {
+      const c = classifyPtr(rv);
+      log("TRACE|LEAVE|PATCHED_TAIL_94|" + fmtClassify(c));
+    } catch (e) {}
   });
   attach(CFG.IL2CPP_PATCHED_TAIL_108, "PatchedTail108", function (args) {
     state.counts.patchedTail108++;
     log("TRACE|ENTER|PATCHED_TAIL_108|w0=0x" + a32(args, 0).toString(16) + " x1=" + args[1]);
   }, function (rv) {
-    const c = classifyPtr(rv);
-    log("TRACE|LEAVE|PATCHED_TAIL_108|" + fmtClassify(c));
+    try {
+      const c = classifyPtr(rv);
+      log("TRACE|LEAVE|PATCHED_TAIL_108|" + fmtClassify(c));
+    } catch (e) {}
   });
 
   // lazy resolver: log returned target pointer (module+RVA)
   attach(CFG.IL2CPP_RESOLVER, "Resolver", function (args) {
     state.counts.resolver++;
   }, function (rv) {
-    log("TRACE|RESOLVER_RET|target=" + rv + " mod=" + modTag(rv));
+    try {
+      log("TRACE|RESOLVER_RET|target=" + rv + " mod=" + modTag(rv));
+    } catch (e) {}
   });
+
+  function compactBacktrace(ctx) {
+    try {
+      const bt = Thread.backtrace(ctx, Backtracer.ACCURATE);
+      const frames = [];
+      for (let i = 0; i < bt.length && i < CFG.BACKTRACE_FRAMES; i++) frames.push(modTag(bt[i]));
+      return frames.join(" <- ");
+    } catch (e) { return "bt-err"; }
+  }
 
   // KALBAKOLACF: Tag94 wrapper
   attach(CFG.IL2CPP_KALBAKOLACF, "KALBAKOLACF", function (args) {
@@ -456,17 +556,21 @@ function installIl2cppHooks(base) {
       " x4=" + args[4] + " x5=" + args[5] + " x5mod=" + modTag(args[5]) +
       " x19=" + this.context.x19 + " x19mod=" + modTag(this.context.x19));
   }, function (rv) {
-    const c = classifyPtr(rv);
-    log("TRACE|LEAVE|KALBAKOLACF|seq=" + this.seq + " ret=" + rv + " " + fmtClassify(c));
-    if (isMagic94(c)) {
-      state.magicHits.push({ tag: "KALBAKOLACF", seq: this.seq, c: c });
-      log("SUMMARY|MAGIC94|KALBAKOLACF|seq=" + this.seq + " " + fmtClassify(c));
-      flushSysRing("MAGIC94_KALBAKOLACF");
-      try {
-        const bt = Thread.backtrace(this.context, Backtracer.ACCURATE);
-        for (let i = 0; i < bt.length && i < 12; i++) log("TRACE|BT|KALBAKOLACF|frame=" + i + " " + modTag(bt[i]));
-      } catch (e) {}
-    }
+    try {
+      const c = classifyPtr(rv);
+      log("TRACE|LEAVE|KALBAKOLACF|seq=" + this.seq + " ret=" + rv + " " + fmtClassify(c) + " bt=" + compactBacktrace(this.context));
+      if (isMagic94(c)) {
+        state.tag94Hit = true;
+        state.magicHits.push({ tag: "KALBAKOLACF", seq: this.seq, c: c });
+        flushSysRing("MAGIC94_KALBAKOLACF");
+        log("SUMMARY|MAGIC94|KALBAKOLACF|seq=" + this.seq + " " + fmtClassify(c));
+        try {
+          const bt = Thread.backtrace(this.context, Backtracer.ACCURATE);
+          for (let i = 0; i < bt.length && i < CFG.BACKTRACE_FRAMES; i++) log("TRACE|BT|KALBAKOLACF|frame=" + i + " " + modTag(bt[i]));
+        } catch (e) {}
+        maybeStopBoth();
+      }
+    } catch (e) {}
   });
 
   // FBFCOJBFBFP: Tag108 wrapper
@@ -477,17 +581,21 @@ function installIl2cppHooks(base) {
       " w1=0x" + a32(args, 1).toString(16) + " x2=" + args[2] + " x3=" + args[3] +
       " w19=0x" + (this.context.x19.toInt32() >>> 0).toString(16));
   }, function (rv) {
-    const c = classifyPtr(rv);
-    log("TRACE|LEAVE|FBFCOJBFBFP|seq=" + this.seq + " ret=" + rv + " " + fmtClassify(c));
-    if (isMagic108(c)) {
-      state.magicHits.push({ tag: "FBFCOJBFBFP", seq: this.seq, c: c });
-      log("SUMMARY|MAGIC108|FBFCOJBFBFP|seq=" + this.seq + " " + fmtClassify(c));
-      flushSysRing("MAGIC108_FBFCOJBFBFP");
-      try {
-        const bt = Thread.backtrace(this.context, Backtracer.ACCURATE);
-        for (let i = 0; i < bt.length && i < 12; i++) log("TRACE|BT|FBFCOJBFBFP|frame=" + i + " " + modTag(bt[i]));
-      } catch (e) {}
-    }
+    try {
+      const c = classifyPtr(rv);
+      log("TRACE|LEAVE|FBFCOJBFBFP|seq=" + this.seq + " ret=" + rv + " " + fmtClassify(c) + " bt=" + compactBacktrace(this.context));
+      if (isMagic108(c)) {
+        state.tag108Hit = true;
+        state.magicHits.push({ tag: "FBFCOJBFBFP", seq: this.seq, c: c });
+        flushSysRing("MAGIC108_FBFCOJBFBFP");
+        log("SUMMARY|MAGIC108|FBFCOJBFBFP|seq=" + this.seq + " " + fmtClassify(c));
+        try {
+          const bt = Thread.backtrace(this.context, Backtracer.ACCURATE);
+          for (let i = 0; i < bt.length && i < CFG.BACKTRACE_FRAMES; i++) log("TRACE|BT|FBFCOJBFBFP|frame=" + i + " " + modTag(bt[i]));
+        } catch (e) {}
+        maybeStopBoth();
+      }
+    } catch (e) {}
   });
 
   // sym86 dispatcher
@@ -503,13 +611,15 @@ function installIl2cppHooks(base) {
       " x4=" + args[4] + " x5=" + args[5] + " x5mod=" + modTag(args[5]) + " x6=" + args[6] +
       " slot=0x" + sv.toString() + " slotmod=" + modTag(sv));
   }, function (rv) {
-    const c = classifyPtr(rv);
-    log("TRACE|LEAVE|SYM86_DISP|seq=" + this.seq + " ret=" + rv + " " + fmtClassify(c));
-    if (isMagic94(c) || isMagic108(c)) {
-      state.magicHits.push({ tag: "SYM86_DISP", seq: this.seq, c: c });
-      log("SUMMARY|MAGIC|SYM86_DISP|seq=" + this.seq + " " + fmtClassify(c));
-      flushSysRing("MAGIC_SYM86_DISP");
-    }
+    try {
+      const c = classifyPtr(rv);
+      log("TRACE|LEAVE|SYM86_DISP|seq=" + this.seq + " ret=" + rv + " " + fmtClassify(c));
+      if (isMagic94(c) || isMagic108(c)) {
+        state.magicHits.push({ tag: "SYM86_DISP", seq: this.seq, c: c });
+        log("SUMMARY|MAGIC|SYM86_DISP|seq=" + this.seq + " " + fmtClassify(c));
+        flushSysRing("MAGIC_SYM86_DISP");
+      }
+    } catch (e) {}
   });
 
   // sym87 dispatcher
@@ -525,8 +635,10 @@ function installIl2cppHooks(base) {
       " x4=" + args[4] + " x5=" + args[5] + " x6=" + args[6] + " x7=" + args[7] +
       " slot=0x" + sv.toString() + " slotmod=" + modTag(sv));
   }, function (rv) {
-    const c = classifyPtr(rv);
-    log("TRACE|LEAVE|SYM87_DISP|seq=" + this.seq + " ret=" + rv + " " + fmtClassify(c));
+    try {
+      const c = classifyPtr(rv);
+      log("TRACE|LEAVE|SYM87_DISP|seq=" + this.seq + " ret=" + rv + " " + fmtClassify(c));
+    } catch (e) {}
   });
 
   // release opcode 0x69 dispatcher
@@ -536,10 +648,22 @@ function installIl2cppHooks(base) {
     log("TRACE|ENTER|RELEASE_69|seq=" + this.seq + " w0=0x" + a32(args, 0).toString(16) +
       " x5=" + args[5] + " x6=" + args[6]);
   }, function (rv) {
-    log("TRACE|LEAVE|RELEASE_69|seq=" + this.seq + " ret=" + rv);
+    try {
+      log("TRACE|LEAVE|RELEASE_69|seq=" + this.seq + " ret=" + rv);
+    } catch (e) {}
   });
 
   log("TRACE|HOOKS|il2cpp=installed base=" + base);
+}
+
+function maybeStopBoth() {
+  try {
+    if (state.tag94Hit && state.tag108Hit && !state.stopSent) {
+      state.stopSent = true;
+      log("SUMMARY|STOP|both_wrappers_hit tag94=1 tag108=1");
+      try { send({ type: "stop", tag94: 1, tag108: 1 }); } catch (e) {}
+    }
+  } catch (e) {}
 }
 
 /* ---------------- libGGP direct hooks ---------------- */
@@ -590,7 +714,8 @@ function emitSummary() {
       " rel69=" + state.counts.release69 + " isPatched=" + state.counts.isPatched +
       " getPatch=" + state.counts.getPatch + " tail94=" + state.counts.patchedTail94 +
       " tail108=" + state.counts.patchedTail108 + " resolver=" + state.counts.resolver +
-      " dlopenTarget=" + state.counts.dlopenTarget + " magicHits=" + state.magicHits.length +
+      " dlopenTarget=" + state.counts.dlopenTarget + " mmapExec=" + state.counts.mmapExec +
+      " magicHits=" + state.magicHits.length +
       " il2cpp=" + (state.il2cppBase ? state.il2cppBase : "null") +
       " ggp=" + (state.ggpBase ? state.ggpBase : "null") +
       " execRanges=" + Object.keys(state.execRangesSeen).length);
@@ -614,6 +739,8 @@ log("TRACE|CONFIG|il2cpp_w94=0x" + CFG.IL2CPP_KALBAKOLACF.toString(16) +
   " isPatched=0x" + CFG.IL2CPP_ISPATCHED.toString(16));
 
 hookDlopen();
+hookMmap();
+hookSystem();
 probeModules();
 snapshotExecMaps("init");
 
@@ -621,8 +748,9 @@ setInterval(function () {
   try {
     probeModules();
     if (!state.hookedDlopen) hookDlopen();
+    if (!state.hookedMmap) hookMmap();
   } catch (e) {}
-}, 1500);
+}, CFG.PROBE_MS);
 
 setInterval(function () {
   try { snapshotExecMaps("tick"); } catch (e) {}
