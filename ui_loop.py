@@ -4,8 +4,8 @@
 Drives the emulator through first-run dialogs and the guest/tap-to-begin flow
 using uiautomator XML (when available) plus coordinate fallback taps.
 
-Redaction: prints only UI|tap / UI|focus / UI|stop lines. Never dumps XML,
-screenshots, guest files, tokens, or raw payloads.
+Redaction: prints only UI|tap group+coordinates and UI|focus lines. Never
+dumps XML, screenshots, guest files, tokens, or raw payloads.
 """
 import os
 import re
@@ -16,22 +16,23 @@ import xml.etree.ElementTree as ET
 
 ADB = os.environ.get("ADB", "adb")
 RAW_LOG = os.environ.get("RAW_LOG", "/tmp/frida_raw.log")
-CAP_SECS = float(os.environ.get("CAP_SECS", "330"))
-POLL = float(os.environ.get("POLL", "3.0"))
-W, H = int(os.environ.get("UI_W", "1080")), int(os.environ.get("UI_H", "1920"))
+CAP_SECS = float(os.environ.get("CAP_SECS", "900"))
+POLL = float(os.environ.get("POLL", "2.0"))
+W, H = int(os.environ.get("UI_W", "540")), int(os.environ.get("UI_H", "960"))
 PKG = os.environ.get("TARGET_PKG", "com.dts.freefiremax")
 
 # (priority, group, [regex/substring keywords])
 KEYWORD_GROUPS = [
+    (0, "anr-wait", [r"isn't responding", r"not responding", r"\bwait\b"]),
     (0, "allow-permission", [r"\ballow\b", r"while using the app", r"only this time", r"\baccept\b", r"\bagree\b"]),
-    (1, "start", [r"tap to begin", r"tap to start", r"tap to login", r"tap to enter", r"\bstart\b", r"\bbegin\b", r"开始", r"开始游戏"]),
-    (2, "guest", [r"\bguest\b", r"login with guest", r"continue as guest", r"play as guest", r"游客", r"游客登录"]),
-    (3, "confirm", [r"\bconfirm\b", r"\bok\b", r"\bcontinue\b", r"\benter\b", r"\bnext\b", r"got it", r"\bconfirm\b", r"\byes\b", r"确定"]),
-    (4, "dismiss", [r"\bclose\b", r"\bskip\b", r"no thanks", r"not now", r"\blater\b", r"\bwait\b", r"\brefresh\b", r"\bretry\b", r"取消"]),
+    (1, "start", [r"tap to begin", r"tap to start", r"tap to login", r"tap to enter", r"\bstart\b", r"\bbegin\b", "시작", "开始", "スタート"]),
+    (2, "guest", [r"\bguest\b", r"login with guest", r"continue as guest", r"play as guest", "游客", "ゲスト", "게스트"]),
+    (3, "confirm", [r"\bconfirm\b", r"\bok\b", r"\bcontinue\b", r"\benter\b", r"\bnext\b", r"got it", r"\byes\b", "확인", "确定", "確認"]),
+    (4, "dismiss", [r"\bclose\b", r"\bskip\b", r"no thanks", r"not now", r"\blater\b", r"\brefresh\b", r"\bretry\b", "닫기", "关闭", "閉じる"]),
 ]
 
 
-def adb(args, timeout=25):
+def adb(args, timeout=20):
     cmd = [ADB] + args
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -40,10 +41,51 @@ def adb(args, timeout=25):
         return -1, "", str(e)
 
 
+def update_size_from_text(out):
+    global W, H
+    # Prefer current rotated window-manager dimensions when present.
+    for pat in (r"\bcur=(\d+)x(\d+)", r"\binit=(\d+)x(\d+)"):
+        m = re.search(pat, out)
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+            if 100 <= w <= 4000 and 100 <= h <= 4000:
+                W, H = w, h
+                return
+
+
+def detect_orientation():
+    global W, H
+    rc, out, _ = adb(["shell", "wm", "size"], timeout=12)
+    nat_w, nat_h = 540, 960
+    if rc == 0:
+        m = re.search(r"(\d+)x(\d+)", out)
+        if m:
+            nat_w, nat_h = int(m.group(1)), int(m.group(2))
+    rc, out, _ = adb(["shell", "dumpsys", "input"], timeout=18)
+    rot = None
+    if rc == 0:
+        for pat in (r"SurfaceOrientation:\s*([0-3])", r"orientation=([0-3])"):
+            m = re.search(pat, out)
+            if m:
+                rot = int(m.group(1))
+                break
+    if rot in (1, 3):
+        W, H = max(nat_w, nat_h), min(nat_w, nat_h)
+    elif rot in (0, 2):
+        W, H = nat_w, nat_h
+    return rot
+
+
 def focused():
-    rc, out, _ = adb(["shell", "dumpsys", "window"], timeout=15)
+    global W, H
+    rc, out, _ = adb(["shell", "dumpsys", "window"], timeout=18)
     if rc != 0:
         return "-"
+    m = re.search(r"\bcur=(\d+)x(\d+)", out)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+        if 100 <= w <= 4000 and 100 <= h <= 4000:
+            W, H = w, h
     lines = []
     for ln in out.splitlines():
         if "mCurrentFocus" in ln or "mFocusedApp" in ln:
@@ -61,10 +103,10 @@ def app_alive():
 
 
 def dump_ui():
-    rc, _, _ = adb(["shell", "uiautomator", "dump", "/sdcard/ui.xml"], timeout=25)
+    rc, _, _ = adb(["shell", "uiautomator", "dump", "/sdcard/ui.xml"], timeout=22)
     if rc != 0:
         return ""
-    rc, out, _ = adb(["exec-out", "cat", "/sdcard/ui.xml"], timeout=25)
+    rc, out, _ = adb(["exec-out", "cat", "/sdcard/ui.xml"], timeout=18)
     if rc != 0 or not out.strip():
         return ""
     return out
@@ -74,6 +116,12 @@ def hit_check():
     """Return (has94, has108) from TRACE lines only."""
     try:
         with open(RAW_LOG, "r", errors="replace") as f:
+            try:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 500000))
+            except Exception:
+                pass
             data = f.read()
     except FileNotFoundError:
         return False, False
@@ -83,12 +131,14 @@ def hit_check():
 
 
 def parse_and_tap(xml):
+    global W, H
     try:
         root = ET.fromstring(xml)
     except Exception:
         return False, "parse-fail"
 
-    candidates = []  # (priority, clickable_rank, cx, cy, group, text60)
+    candidates = []  # (priority, click_rank, cx, cy, group)
+    max_x, max_y = 0, 0
     for node in root.iter():
         attrs = node.attrib
         if attrs.get("enabled", "true") == "false":
@@ -100,6 +150,10 @@ def parse_and_tap(xml):
         x1, y1, x2, y2 = map(int, m.groups())
         if x2 <= x1 or y2 <= y1:
             continue
+        if x2 > max_x:
+            max_x = x2
+        if y2 > max_y:
+            max_y = y2
         cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
         text = " ".join(v for k, v in attrs.items() if k in ("text", "content-desc", "resource-id")).lower()
         if not text.strip():
@@ -107,7 +161,13 @@ def parse_and_tap(xml):
         for prio, group, patterns in KEYWORD_GROUPS:
             matched = False
             for pat in patterns:
-                if pat.startswith("\\b") or "\\b" in pat or pat.isascii() and pat.replace("\\b", "").isalpha() and len(pat.replace("\\b", "")) <= 5:
+                if not pat:
+                    continue
+                if any(ord(ch) > 127 for ch in pat):
+                    if pat in text:
+                        matched = True
+                        break
+                elif "\\b" in pat or (pat.isalpha() and len(pat) <= 5):
                     if re.search(pat, text):
                         matched = True
                         break
@@ -116,38 +176,48 @@ def parse_and_tap(xml):
                     break
             if matched:
                 click_rank = 0 if attrs.get("clickable", "false") == "true" else 1
-                candidates.append((prio, click_rank, cx, cy, group, text[:60].replace("\n", " ")))
+                candidates.append((prio, click_rank, cx, cy, group))
                 break
+
+    if 100 <= max_x <= 4000 and 100 <= max_y <= 4000:
+        W, H = max_x, max_y
 
     if not candidates:
         return False, "no-match"
 
     candidates.sort(key=lambda c: (c[0], c[1]))
-    prio, _, cx, cy, group, desc = candidates[0]
-    rc, _, _ = adb(["shell", "input", "tap", str(cx), str(cy)], timeout=15)
-    return rc == 0, f"{group} {cx},{cy} ({desc})"
+    prio, _, cx, cy, group = candidates[0]
+    rc, _, _ = adb(["shell", "input", "tap", str(cx), str(cy)], timeout=12)
+    return rc == 0, f"xml {group} {cx},{cy} p{prio} screen={W}x{H}"
 
 
-# Fallback cycle for Unity/WebView surfaces not exposed via uiautomator (portrait fractions)
+# Fallback cycle for Unity/WebView surfaces not exposed via uiautomator.
+# Fractions are relative to the current rotated display size.
 FALLBACK_FRACS = [
     (0.5, 0.781), (0.5, 0.844), (0.5, 0.906), (0.5, 0.948),
-    (0.5, 0.703), (0.5, 0.599), (0.5, 0.5), (0.5, 0.885), (0.5, 0.8125),
+    (0.5, 0.703), (0.5, 0.599), (0.5, 0.5), (0.5, 0.885),
+    (0.5, 0.8125), (0.5, 0.65), (0.5, 0.75),
 ]
 
 
 def fallback_tap(index):
     fx, fy = FALLBACK_FRACS[index % len(FALLBACK_FRACS)]
     x, y = int(W * fx), int(H * fy)
-    rc, _, _ = adb(["shell", "input", "tap", str(x), str(y)], timeout=15)
-    return rc == 0, f"fallback {x},{y}"
+    rc, _, _ = adb(["shell", "input", "tap", str(x), str(y)], timeout=12)
+    return rc == 0, f"fallback {x},{y} screen={W}x{H}"
 
 
 def main():
     deadline = time.time() + CAP_SECS
     idx = 0
+    loop_i = 0
     last = ""
     last_focus = ""
     gone_checks = 0
+    last_dump = -999
+    dump_interval = 4
+    rot = detect_orientation()
+    print(f"UI|init screen={W}x{H} rot={rot} cap={CAP_SECS}", flush=True)
 
     while time.time() < deadline:
         has94, has108 = hit_check()
@@ -156,10 +226,17 @@ def main():
             print("UI|stop both-wrapper-hits", flush=True)
             return 0
 
-        foc = focused()
-        if foc != last_focus:
-            print("UI|focus " + foc, flush=True)
-            last_focus = foc
+        if loop_i > 0 and loop_i % 10 == 0:
+            detect_orientation()
+
+        if loop_i == 0 or loop_i % 4 == 0:
+            foc = focused()
+            if foc != last_focus:
+                print("UI|focus " + foc, flush=True)
+                last_focus = foc
+        else:
+            foc = last_focus
+        anr = ("not responding" in foc.lower()) or ("application not responding" in foc.lower())
 
         if not app_alive():
             gone_checks += 1
@@ -167,14 +244,21 @@ def main():
                 print("UI|stop app-not-running", flush=True)
                 return 0
             time.sleep(POLL)
+            loop_i += 1
             continue
         gone_checks = 0
 
-        xml = dump_ui()
-        if xml:
-            ok, detail = parse_and_tap(xml)
-        else:
-            ok, detail = False, "dump-fail"
+        ok = False
+        detail = ""
+        if anr or (loop_i - last_dump) >= dump_interval:
+            xml = dump_ui()
+            last_dump = loop_i
+            if xml:
+                ok, detail = parse_and_tap(xml)
+                dump_interval = 3 if ok else 5
+            else:
+                detail = "dump-fail"
+                dump_interval = 5
 
         if not ok:
             ok, detail = fallback_tap(idx)
@@ -185,6 +269,7 @@ def main():
             print(line, flush=True)
             last = line
 
+        loop_i += 1
         time.sleep(POLL)
 
     has94, has108 = hit_check()

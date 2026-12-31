@@ -54,6 +54,7 @@ const state = {
   sym86Ops: {},
   sym87Ops: {},
   isPatchedIds: {},
+  getPatchIds: {},
   magicHits: [],
   execRangesSeen: {},
   sysRing: [],
@@ -402,12 +403,12 @@ function installIl2cppHooks(base) {
     state.counts.isPatched++;
     state.isPatchedIds[this.id] = state.isPatchedIds[this.id] || 0;
     state.isPatchedIds[this.id]++;
+    this.logIt = (this.id === 0x32 || this.id === 0x3f || state.counts.isPatched <= 120);
   }, function (rv) {
     try {
+      if (!this.logIt) return;
       const r = rv.toInt32();
-      if (this.id === 0x32 || this.id === 0x3f || state.counts.isPatched <= 250) {
-        log("TRACE|ISPATCHED|id=0x" + this.id.toString(16) + " ret=" + r + " tid=" + Process.getCurrentThreadId());
-      }
+      log("TRACE|ISPATCHED|id=0x" + this.id.toString(16) + " ret=" + r + " tid=" + Process.getCurrentThreadId());
     } catch (e) {}
   });
 
@@ -415,8 +416,11 @@ function installIl2cppHooks(base) {
   attach(CFG.IL2CPP_GETPATCH, "GetPatch", function (args) {
     this.id = a32(args, 0);
     state.counts.getPatch++;
-    log("TRACE|GETPATCH|id=0x" + this.id.toString(16));
+    state.getPatchIds[this.id] = (state.getPatchIds[this.id] || 0) + 1;
+    this.logIt = (this.id === 0x32 || this.id === 0x3f || state.counts.getPatch <= 80);
+    if (this.logIt) log("TRACE|GETPATCH|id=0x" + this.id.toString(16));
   }, function (rv) {
+    if (!this.logIt) return;
     log("TRACE|GETPATCH_RET|id=0x" + this.id.toString(16) + " x0=" + rv + " mod=" + modTag(rv));
   });
 
@@ -610,7 +614,6 @@ log("TRACE|CONFIG|il2cpp_w94=0x" + CFG.IL2CPP_KALBAKOLACF.toString(16) +
   " isPatched=0x" + CFG.IL2CPP_ISPATCHED.toString(16));
 
 hookDlopen();
-hookSystem();
 probeModules();
 snapshotExecMaps("init");
 
@@ -618,13 +621,12 @@ setInterval(function () {
   try {
     probeModules();
     if (!state.hookedDlopen) hookDlopen();
-    if (!state.hookedSystem) hookSystem();
   } catch (e) {}
-}, 750);
+}, 1500);
 
 setInterval(function () {
   try { snapshotExecMaps("tick"); } catch (e) {}
-}, 2500);
+}, 15000);
 
 setInterval(function () {
   try { emitSummary(); } catch (e) {}
