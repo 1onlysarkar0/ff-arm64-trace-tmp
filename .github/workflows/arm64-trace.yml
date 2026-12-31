@@ -13,7 +13,7 @@ jobs:
     runs-on: macos-14
     timeout-minutes: 25
     env:
-      ANDROID_HOME: ${{ runner.temp }}/android-sdk
+      ANDROID_HOME: ${{ github.workspace }}/android-sdk
       ADB: adb
       GUEST_BLOB_B64: ${{ secrets.GUEST_BLOB_B64 }}
       GUEST_PASS: ${{ secrets.GUEST_PASS }}
