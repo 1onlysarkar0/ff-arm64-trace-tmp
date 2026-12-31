@@ -377,6 +377,46 @@ jobs:
               sys.exit(1)
           PY
           echo "META|frida_api_ok=1"
+          echo "META|selinux=$(adb shell getenforce 2>/dev/null | tr -d '\r') frida_ctx=$(adb shell "ps -AZ 2>/dev/null | grep frida-server" | tr -d '\r' | head -1 | cut -c1-160)"
+          /tmp/fvenv/bin/python - <<'PY'
+          import signal, time, traceback
+          import frida
+          def _alarm(signum, frame):
+              raise TimeoutError("smoke_timeout")
+          signal.signal(signal.SIGALRM, _alarm)
+          signal.alarm(90)
+          try:
+              dev = frida.get_usb_device(timeout=30)
+              pid = dev.spawn(["com.android.settings"], timeout=45)
+              print("META|smoke_spawn=" + str(pid), flush=True)
+              sess = dev.attach(pid)
+              print("META|smoke_attach=ok", flush=True)
+              sc = sess.create_script('console.log("SMOKE|JS_OK");')
+              sc.load()
+              dev.resume(pid)
+              time.sleep(1.5)
+              try:
+                  sess.detach()
+              except Exception:
+                  pass
+              try:
+                  dev.kill(pid)
+              except Exception:
+                  pass
+              print("META|smoke_ok=1", flush=True)
+          except Exception as e:
+              print("META|smoke_fail=" + type(e).__name__ + ": " + str(e), flush=True)
+              traceback.print_exc()
+          finally:
+              signal.alarm(0)
+          PY
+          PS2=$(adb shell "ps -A 2>/dev/null | grep frida-server" 2>/dev/null | tr -d '\r' | head -1 || true)
+          echo "META|frida_server_ps_after_smoke=$PS2"
+          if [ -z "$PS2" ]; then
+            echo "META|frida_server_restarting"
+            adb shell "nohup /data/local/tmp/frida-server >/data/local/tmp/fs.log 2>&1 </dev/null &" >/dev/null 2>&1 || true
+            sleep 3
+          fi
 
       - name: Run Frida trace
         shell: bash
@@ -399,7 +439,15 @@ jobs:
           grep -E '^TRACE\|(HOST|START|CONFIG|HOOKS|MODLOAD|IL2CPP|GGP_BASE|ERR)|JSERR' "$RAW_LOG" 2>/dev/null | head -20 || true
           if [ "$STARTED" != "1" ]; then
             echo "META|frida_start_missing:"
-            tail -12 "$RAW_LOG" 2>/dev/null | cut -c1-220 || true
+            tail -15 "$RAW_LOG" 2>/dev/null | cut -c1-240 || true
+            echo "META|fs_log_tail:"
+            adb shell tail -30 /data/local/tmp/fs.log 2>/dev/null | tr -d '\r' | cut -c1-240 || true
+            echo "META|ps_frida_app:"
+            adb shell "ps -A | grep -E 'frida|freefire'" 2>/dev/null | tr -d '\r' | head -5 || true
+            echo "META|logcat_crash:"
+            adb logcat -d -t 400 2>/dev/null | grep -E 'Frida|frida|Fatal signal|FATAL EXCEPTION|Abort message|>>> com\.dts\.freefiremax|DEBUG.*freefire' | tail -25 | cut -c1-220 || true
+            echo "META|tombstones:"
+            adb shell "ls -l /data/tombstones 2>/dev/null | tail -3" 2>/dev/null | tr -d '\r' || true
             exit 1
           fi
 
