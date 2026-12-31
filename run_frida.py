@@ -234,13 +234,9 @@ def main():
 
     if MODE == "spawn_extend":
         attach_ams_timeout_hook(dev, t0)
-        # Always restart frida-server after the hook attempt so the device
-        # connection is clean for the real trace, whether the hook succeeded
-        # or failed (instrumenting system_server can wedge frida-server).
-        print("TRACE|HOST|restarting_frida_server_before_spawn elapsed=%.1f" % (now() - t0), flush=True)
-        restart_frida_server()
-        dev = frida.get_usb_device(timeout=45)
-        print("TRACE|HOST|device_reconnected elapsed=%.1f" % (now() - t0), flush=True)
+        # Best-effort AMS hook uses the SAME frida device/connection (no
+        # frida-server restart / device reconnect) so attach-to-app keeps
+        # working exactly like the proven baseline spawn mode.
 
     detached = {"flag": False}
     stop = {"flag": False}
