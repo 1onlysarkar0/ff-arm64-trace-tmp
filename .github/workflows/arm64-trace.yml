@@ -1,0 +1,323 @@
+name: arm64-trace
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trace:
+    runs-on: macos-14
+    timeout-minutes: 25
+    env:
+      ANDROID_HOME: ${{ runner.temp }}/android-sdk
+      ADB: adb
+      GUEST_BLOB_B64: ${{ secrets.GUEST_BLOB_B64 }}
+      GUEST_PASS: ${{ secrets.GUEST_PASS }}
+      RAW_LOG: /tmp/frida_raw.log
+    steps:
+      - name: Print arch / hardware
+        shell: bash
+        run: |
+          set -u
+          echo "META|arch=$(uname -m)"
+          echo "META|cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
+          echo "META|runner=$RUNNER_OS"
+          echo "META|github_repo=${GITHUB_REPOSITORY}"
+
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Android SDK
+        shell: bash
+        run: |
+          set +x
+          SDK_DIR="$HOME/android-sdk"
+          CMDLINE_DIR="$SDK_DIR/cmdline-tools/latest"
+          if [ -d "$ANDROID_HOME/platform-tools" ] && [ -d "$ANDROID_HOME/emulator" ]; then
+            echo "META|sdk=preinstalled $ANDROID_HOME"
+          elif [ -d "$CMDLINE_DIR/bin" ]; then
+            echo "META|sdk=existing cmdline-tools $SDK_DIR"
+            export ANDROID_HOME="$SDK_DIR"
+          else
+            echo "META|sdk=download commandlinetools"
+            mkdir -p "$SDK_DIR"
+            cd "$SDK_DIR"
+            curl -fsSL -o cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip
+            unzip -qo cmdline-tools.zip -d "$SDK_DIR"
+            rm -f cmdline-tools.zip
+            mkdir -p "$CMDLINE_DIR"
+            mv "$SDK_DIR/cmdline-tools"/* "$CMDLINE_DIR/" 2>/dev/null || true
+            export ANDROID_HOME="$SDK_DIR"
+          fi
+          export JAVA_HOME=$(/usr/libexec/java_home -v 17 2>/dev/null || /usr/libexec/java_home)
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "JAVA_HOME=$JAVA_HOME" >> $GITHUB_ENV
+          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/emulator" >> $GITHUB_PATH
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          echo "META|java=$JAVA_HOME"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --version
+
+      - name: Install SDK components
+        shell: bash
+        run: |
+          set +x
+          export ANDROID_HOME="$HOME/android-sdk"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "emulator" >/dev/null 2>&1 || true
+          IMAGE=""
+          if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list 2>/dev/null | grep -q "system-images;android-30;default;arm64-v8a"; then
+            IMAGE="system-images;android-30;default;arm64-v8a"
+          else
+            echo "META|android30-default-arm64-v8a-not-found listing matches:"
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list 2>/dev/null | grep -E "system-images.*default.*arm64-v8a" | head -20 || true
+            for cand in "system-images;android-31;default;arm64-v8a" "system-images;android-29;default;arm64-v8a" "system-images;android-30;google_apis;arm64-v8a"; do
+              if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list 2>/dev/null | grep -qF "$cand"; then IMAGE="$cand"; break; fi
+            done
+          fi
+          echo "META|image=$IMAGE"
+          if [ -n "$IMAGE" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "$IMAGE" >/dev/null 2>&1 || true
+          fi
+          echo "IMAGE=$IMAGE" >> $GITHUB_ENV
+
+      - name: Create AVD
+        shell: bash
+        run: |
+          set +x
+          export ANDROID_HOME="$HOME/android-sdk"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          IMAGE="${IMAGE:-system-images;android-30;default;arm64-v8a}"
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n ffarm64 -k "$IMAGE" -d pixel_2 --force >/dev/null 2>&1 || true
+          CFG="$HOME/.android/avd/ffarm64.avd/config.ini"
+          if [ -f "$CFG" ]; then
+            {
+              echo "hw.ramSize=4096"
+              echo "hw.keyboard=yes"
+              echo "disk.dataPartition.size=8G"
+              echo "hw.lcd.width=1080"
+              echo "hw.lcd.height=1920"
+              echo "hw.lcd.density=420"
+            } >> "$CFG"
+          fi
+          echo "META|avd=ffarm64 image=$IMAGE"
+
+      - name: Boot emulator
+        shell: bash
+        run: |
+          set +x
+          export ANDROID_HOME="$HOME/android-sdk"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          emulator -avd ffarm64 -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -memory 4096 -cores 4 \
+            -camera-back none -camera-front none > /tmp/emulator.log 2>&1 &
+          EMU_PID=$!
+          echo "META|emulator_pid=$EMU_PID"
+          BOOTED=0
+          END=$((SECONDS + 360))
+          while [ $SECONDS -lt $END ]; do
+            if adb wait-for-device 2>/dev/null && [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+              BOOTED=1
+              break
+            fi
+            sleep 5
+          done
+          echo "META|booted=$BOOTED"
+          if [ "$BOOTED" = "1" ]; then
+            sleep 15
+            adb shell input keyevent 82 >/dev/null 2>&1 || true
+            adb shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
+            adb shell settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
+            adb shell settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
+          fi
+
+      - name: adb root + verify
+        shell: bash
+        run: |
+          set +x
+          adb root >/dev/null 2>&1 || true
+          sleep 3
+          adb wait-for-device >/dev/null 2>&1 || true
+          ID_OUT=$(adb shell id 2>/dev/null | tr -d '\r' || true)
+          echo "META|adb_id=$ID_OUT"
+          echo "$ID_OUT" | grep -q "uid=0(root)" && echo "META|root=ok" || echo "META|root=not-root"
+
+      - name: Download APKs from release
+        shell: bash
+        run: |
+          set +x
+          mkdir -p apks
+          gh release download trace-apks -R "${GITHUB_REPOSITORY}" -D apks 2>&1 || true
+          ls -l apks/ 2>/dev/null || true
+          echo "META|apk_dir=apks"
+
+      - name: Install APKs
+        shell: bash
+        run: |
+          set +x
+          export ANDROID_HOME="$HOME/android-sdk"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          APK_ARGS=()
+          for f in apks/base.apk apks/split_config.arm64_v8a.apk apks/split_asset_pack_install_time.apk; do
+            if [ -f "$f" ]; then APK_ARGS+=("$f"); fi
+          done
+          if [ ${#APK_ARGS[@]} -gt 0 ]; then
+            adb install-multiple -r -t "${APK_ARGS[@]}" >/tmp/install.log 2>&1 || true
+            cat /tmp/install.log | tail -5 || true
+          fi
+          PM_PATH=$(adb shell pm path com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)
+          echo "META|pm_path=$PM_PATH"
+          UID=$(adb shell dumpsys package com.dts.freefiremax 2>/dev/null | grep -m1 userId= | sed 's/.*userId=//' | tr -d '\r' || true)
+          echo "META|app_uid=$UID"
+          echo "APP_UID=$UID" >> $GITHUB_ENV
+
+      - name: Guest injection
+        shell: bash
+        run: |
+          set +x
+          if [ -z "$GUEST_BLOB_B64" ] || [ -z "$GUEST_PASS" ]; then
+            echo "META|guest=secrets-missing"
+            exit 0
+          fi
+          printf '%s' "$GUEST_BLOB_B64" | base64 -d > /tmp/guest.enc
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:GUEST_PASS -in /tmp/guest.enc -out /tmp/guest.tar.gz
+          rm -rf /tmp/gstage && mkdir -p /tmp/gstage
+          tar -xzf /tmp/guest.tar.gz -C /tmp/gstage --no-same-owner 2>/dev/null || tar -xzf /tmp/guest.tar.gz -C /tmp/gstage
+          echo "META|guest_files=$(ls -l /tmp/gstage | awk 'NR>1{print $5":"$9}' | tr '\n' ',' | sed 's/,$//')"
+          adb push /tmp/gstage/garena_prefs.xml /data/local/tmp/garena_prefs.xml >/dev/null 2>&1 || true
+          adb push /tmp/gstage/guest100067.dat /data/local/tmp/guest100067.dat >/dev/null 2>&1 || true
+          UID="${APP_UID:-0}"
+          adb shell "
+            mkdir -p /data/data/com.dts.freefiremax/shared_prefs &&
+            cp /data/local/tmp/garena_prefs.xml /data/data/com.dts.freefiremax/shared_prefs/garena_prefs.xml &&
+            cp /data/local/tmp/guest100067.dat /data/data/com.dts.freefiremax/shared_prefs/guest100067.dat &&
+            chown -R $UID:$UID /data/data/com.dts.freefiremax/shared_prefs &&
+            chmod 660 /data/data/com.dts.freefiremax/shared_prefs/garena_prefs.xml /data/data/com.dts.freefiremax/shared_prefs/guest100067.dat &&
+            (restorecon -RF /data/data/com.dts.freefiremax/shared_prefs || true) &&
+            rm -f /data/local/tmp/garena_prefs.xml /data/local/tmp/guest100067.dat
+          " >/dev/null 2>&1 || true
+          echo "META|guest=injected sizes-only"
+          rm -f /tmp/guest.enc /tmp/guest.tar.gz
+          rm -rf /tmp/gstage
+
+      - name: Frida server
+        shell: bash
+        run: |
+          set +x
+          export ANDROID_HOME="$HOME/android-sdk"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          python3 -m venv /tmp/fvenv
+          /tmp/fvenv/bin/pip install --quiet frida-tools >/dev/null 2>&1 || true
+          FV=$(/tmp/fvenv/bin/frida --version 2>/dev/null || echo 17.0.0)
+          echo "META|frida_cli=$FV"
+          ASSET="frida-server-${FV}-android-arm64.xz"
+          URL="https://github.com/frida/frida/releases/download/${FV}/${ASSET}"
+          cd /tmp
+          if ! curl -fsSL -o frida-server.xz "$URL" 2>/dev/null; then
+            echo "META|frida_asset_404 querying latest"
+            LATEST=$(curl -fsSL https://api.github.com/repos/frida/frida/releases/latest 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('tag_name',''))" 2>/dev/null || echo "")
+            if [ -n "$LATEST" ]; then
+              /tmp/fvenv/bin/pip install --quiet "frida==$LATEST" "frida-tools==$LATEST" >/dev/null 2>&1 || true
+              FV=$(/tmp/fvenv/bin/frida --version 2>/dev/null || echo "$LATEST")
+              ASSET="frida-server-${FV}-android-arm64.xz"
+              URL="https://github.com/frida/frida/releases/download/${FV}/${ASSET}"
+              curl -fsSL -o frida-server.xz "$URL" 2>/dev/null || true
+            fi
+          fi
+          unxz -f frida-server.xz 2>/dev/null || true
+          if [ -f /tmp/frida-server ]; then
+            chmod 755 /tmp/frida-server
+            adb push /tmp/frida-server /data/local/tmp/frida-server >/dev/null 2>&1 || true
+            adb shell chmod 755 /data/local/tmp/frida-server >/dev/null 2>&1 || true
+            adb shell "nohup /data/local/tmp/frida-server >/data/local/tmp/fs.log 2>&1 &" >/dev/null 2>&1 || true
+            sleep 3
+            /tmp/fvenv/bin/frida-ps -U | head -5 || true
+            echo "META|frida_server=started version=$FV"
+          else
+            echo "META|frida_server=download_failed"
+          fi
+
+      - name: Run Frida trace
+        shell: bash
+        run: |
+          set +x
+          /tmp/fvenv/bin/frida -U -f com.dts.freefiremax -l trace_arm64_ggp.js -o "$RAW_LOG" > /tmp/frida_cli.log 2>&1 &
+          FRIDA_PID=$!
+          echo "META|frida_pid=$FRIDA_PID"
+          sleep 8
+          if [ -f "$RAW_LOG" ]; then
+            echo "META|frida_raw_log=present size=$(wc -c < "$RAW_LOG" 2>/dev/null || echo 0)"
+          else
+            echo "META|frida_raw_log=missing"
+          fi
+          PIDOUT=$(adb shell pidof com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)
+          echo "META|app_pid=$PIDOUT"
+
+      - name: UI automation loop
+        shell: bash
+        run: |
+          set +x
+          export ADB=adb
+          export RAW_LOG=/tmp/frida_raw.log
+          python3 ui_loop.py || true
+
+      - name: Redacted diagnostics
+        shell: bash
+        run: |
+          set +x
+          if [ -f /tmp/frida_raw.log ]; then
+            TRACE_CNT=$(grep -cE '^TRCE\|' /tmp/frida_raw.log 2>/dev/null || true)
+            TRACE_CNT=$(grep -cE '^TRACE\|' /tmp/frida_raw.log 2>/dev/null || echo 0)
+            SUM_CNT=$(grep -cE '^SUMMARY\|' /tmp/frida_raw.log 2>/dev/null || echo 0)
+            K94=$(grep -cE 'KALBAKOLACF' /tmp/frida_raw.log 2>/dev/null || echo 0)
+            K108=$(grep -cE 'FBFCOJBFBFP' /tmp/frida_raw.log 2>/dev/null || echo 0)
+            echo "META|trace_lines=$TRACE_CNT"
+            echo "META|summary_lines=$SUM_CNT"
+            echo "META|k94_hits=$K94"
+            echo "META|k108_hits=$K108"
+            if [ "$K94" = "0" ] && [ "$K108" = "0" ]; then
+              echo "META|last_summaries:"
+              grep -E '^SUMMARY\|' /tmp/frida_raw.log 2>/dev/null | tail -8 || true
+              echo "META|focus=$(adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr '\n' ' ' || true)"
+              echo "META|fatal_count=$(adb logcat -d -t 500 2>/dev/null | grep -cE 'FATAL EXCEPTION|AndroidRuntime' 2>/dev/null || echo 0)"
+            fi
+            echo "META|frida_errors:"
+            grep -E 'Error|TypeError|ReferenceError|not found|Failed to' /tmp/frida_cli.log 2>/dev/null | head -20 || true
+          fi
+
+      - name: Produce summary artifact
+        shell: bash
+        run: |
+          set +x
+          {
+            echo "META|arch=$(uname -m)"
+            echo "META|frida=$(/tmp/fvenv/bin/frida --version 2>/dev/null || echo unknown)"
+            echo "META|wrappers_hit=$(grep -cE 'KALBAKOLACF|FBFCOJBFBFP' /tmp/frida_raw.log 2>/dev/null || echo 0)"
+            grep -E '^(TRACE|SUMMARY)\|' /tmp/frida_raw.log 2>/dev/null | head -n 40000
+          } > trace_arm64_summary.log
+          wc -l trace_arm64_summary.log 2>/dev/null || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trace_arm64_summary
+          path: trace_arm64_summary.log
+          retention-days: 1
+
+      - name: Cleanup temp files
+        if: always()
+        shell: bash
+        run: |
+          set +x
+          rm -f /tmp/guest.enc /tmp/guest.tar.gz /tmp/frida-server /tmp/frida-server.xz 2>/dev/null || true
+          rm -rf /tmp/gstage /tmp/fvenv 2>/dev/null || true
+          adb emu kill >/dev/null 2>&1 || true
+          echo "META|cleanup_done=1"
