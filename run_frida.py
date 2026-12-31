@@ -20,10 +20,13 @@ def main():
     with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
         source = f.read()
 
-    dev = frida.get_usb_device(timeout=30)
+    dev = frida.get_usb_device(timeout=45)
     print("TRACE|HOST|device=" + str(dev.id) + " name=" + str(dev.name), flush=True)
-    pid = dev.spawn([PKG])
+    print("TRACE|HOST|spawning pkg=" + PKG, flush=True)
+    pid = dev.spawn([PKG], timeout=90)
+    print("TRACE|HOST|spawned pid=" + str(pid), flush=True)
     session = dev.attach(pid)
+    print("TRACE|HOST|attached pid=" + str(pid), flush=True)
     detached = {"flag": False}
 
     def on_detached(reason, crash=None):
@@ -54,9 +57,11 @@ def main():
 
     script = session.create_script(source)
     script.on("message", on_message)
+    print("TRACE|HOST|loading_script", flush=True)
     script.load()
+    print("TRACE|HOST|script_loaded", flush=True)
     dev.resume(pid)
-    print("TRACE|HOST|spawned pid=" + str(pid) + " resumed=1", flush=True)
+    print("TRACE|HOST|resumed pid=" + str(pid) + " resumed=1", flush=True)
 
     def handle_term(signum, frame):
         print("TRACE|HOST|signal=" + str(signum), flush=True)

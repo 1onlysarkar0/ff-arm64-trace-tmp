@@ -359,12 +359,24 @@ jobs:
           adb forward tcp:27042 tcp:27042 >/dev/null 2>&1 || true
           PSRC=0
           /tmp/fvenv/bin/frida-ps -U > /tmp/ps.txt 2>/tmp/ps.err || PSRC=$?
-          echo "META|frida_ps_rc=$PSRC lines=$(wc -l < /tmp/ps.txt | tr -d ' ') err=$(head -2 /tmp/ps.err | tr '\n' ' ' | cut -c1-200)"
-          if [ "$PSRC" != "0" ] || [ ! -s /tmp/ps.txt ]; then
-            echo "META|frida_server_failed"
-            adb shell tail -5 /data/local/tmp/fs.log 2>/dev/null | tr -d '\r' || true
-            exit 1
-          fi
+          echo "META|frida_ps_rc=$PSRC lines=$(wc -l < /tmp/ps.txt | tr -d ' ')"
+          echo "META|frida_ps_out_head=$(head -1 /tmp/ps.txt | tr -d '\r' | cut -c1-100) out_tail=$(tail -1 /tmp/ps.txt | tr -d '\r' | cut -c1-100)"
+          echo "META|frida_ps_err_tail=$(tail -3 /tmp/ps.err | tr '\n' ' ' | cut -c1-300)"
+          /tmp/fvenv/bin/python - <<'PY'
+          import sys, traceback
+          import frida
+          print("META|python=" + sys.version.split()[0] + " frida_py=" + frida.__version__, flush=True)
+          try:
+              dev = frida.get_usb_device(timeout=30)
+              print("META|frida_device=" + str(dev.id) + " name=" + str(dev.name), flush=True)
+              procs = dev.enumerate_processes(scope="minimal")
+              print("META|frida_procs=" + str(len(procs)), flush=True)
+          except Exception as e:
+              print("META|frida_api_error=" + type(e).__name__ + ": " + str(e), flush=True)
+              traceback.print_exc()
+              sys.exit(1)
+          PY
+          echo "META|frida_api_ok=1"
 
       - name: Run Frida trace
         shell: bash
