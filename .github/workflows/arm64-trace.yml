@@ -142,6 +142,8 @@ jobs:
 
       - name: Boot emulator (software TCG)
         shell: bash
+        env:
+          ANDROID_I_WANT_MY_TCG: "yes"
         run: |
           set +x
           "$ANDROID_HOME/emulator/emulator" -avd ffarm64 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
