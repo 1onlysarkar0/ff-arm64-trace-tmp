@@ -70,9 +70,9 @@ jobs:
         run: |
           set +x
           export JAVA_HOME="${JAVA_HOME:-$(/usr/libexec/java_home 2>/dev/null || true)}"
-          yes | "$SDKMGR" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          (yes || true) | "$SDKMGR" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
           echo "META|installing platform-tools emulator"
-          yes | "$SDKMGR" --sdk_root="$ANDROID_HOME" "platform-tools" "emulator" > /tmp/sdkm_pt.log 2>&1 || { tail -15 /tmp/sdkm_pt.log; exit 1; }
+          (yes || true) | "$SDKMGR" --sdk_root="$ANDROID_HOME" "platform-tools" "emulator" > /tmp/sdkm_pt.log 2>&1 || { tail -15 /tmp/sdkm_pt.log; exit 1; }
           "$SDKMGR" --version || true
           LIST=$("$SDKMGR" --sdk_root="$ANDROID_HOME" --list 2>/dev/null || true)
           IMAGE=""
@@ -88,7 +88,7 @@ jobs:
             IMAGE="system-images;android-30;google_apis;arm64-v8a"
           fi
           echo "META|image=$IMAGE"
-          yes | "$SDKMGR" --sdk_root="$ANDROID_HOME" "$IMAGE" > /tmp/sdkm_img.log 2>&1 || { tail -20 /tmp/sdkm_img.log; exit 1; }
+          (yes || true) | "$SDKMGR" --sdk_root="$ANDROID_HOME" "$IMAGE" > /tmp/sdkm_img.log 2>&1 || { tail -20 /tmp/sdkm_img.log; exit 1; }
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
           ls -d "$ANDROID_HOME/system-images"/*/*/* 2>/dev/null | head -5 || true
           "$ANDROID_HOME/emulator/emulator" -version 2>&1 | head -3 || true
