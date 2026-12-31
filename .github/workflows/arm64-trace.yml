@@ -296,10 +296,11 @@ jobs:
               except Exception as e2:
                   print("META|frida_list_err=" + type(e2).__name__)
           cands = [a for a in assets if "android-arm64" in a.get("name", "")]
-          print("META|frida_assets=" + ",".join(a["name"] for a in cands[:8]))
+          print("META|frida_assets=" + ",".join(a["name"] for a in cands[:12]))
+          srv = [a for a in cands if a.get("name", "").startswith("frida-server-")]
           pick = None
           for suf in (".xz", ".gz", ""):
-              for a in cands:
+              for a in srv:
                   n = a["name"]
                   if suf == "" and not n.endswith((".xz", ".gz")):
                       pick = a
@@ -309,10 +310,8 @@ jobs:
                       break
               if pick:
                   break
-          if not pick and cands:
-              pick = cands[0]
           if pick is None:
-              print("META|frida_asset=none")
+              print("META|frida_server_asset=none")
               raise SystemExit(1)
           name = pick["name"]
           ext = ".xz" if name.endswith(".xz") else (".gz" if name.endswith(".gz") else "")
@@ -337,17 +336,33 @@ jobs:
             echo "META|frida_download_failed"
             exit 1
           fi
+          FSZ=$(stat -f '%z' /tmp/frida-server 2>/dev/null || echo 0)
+          echo "META|frida_server_bytes=$FSZ"
+          if [ "$FSZ" -lt 1000000 ] || [ "$FSZ" -gt 150000000 ]; then
+            echo "META|frida_server_size_bad"
+            exit 1
+          fi
+          ls -l /tmp/frida-server
           chmod 755 /tmp/frida-server
           adb push /tmp/frida-server /data/local/tmp/frida-server >/dev/null
           adb shell chmod 755 /data/local/tmp/frida-server
-          adb shell "nohup /data/local/tmp/frida-server >/data/local/tmp/fs.log 2>&1 &" >/dev/null 2>&1 || true
-          sleep 4
+          FSV=$(adb shell /data/local/tmp/frida-server --version 2>&1 | tr -d '\r' | head -1 || true)
+          echo "META|frida_server_version=$FSV expected=$FV"
+          adb shell "nohup /data/local/tmp/frida-server >/data/local/tmp/fs.log 2>&1 </dev/null &" >/dev/null 2>&1 || true
+          PS=""
+          for i in $(seq 1 20); do
+            PS=$(adb shell "ps -A 2>/dev/null | grep frida-server" 2>/dev/null | tr -d '\r' | head -1 || true)
+            if [ -n "$PS" ]; then break; fi
+            sleep 1
+          done
+          echo "META|frida_server_ps=$PS"
           adb forward tcp:27042 tcp:27042 >/dev/null 2>&1 || true
-          /tmp/fvenv/bin/frida-ps -U > /tmp/ps.txt 2>/tmp/ps.err || true
-          echo "META|frida_ps_lines=$(wc -l < /tmp/ps.txt | tr -d ' ') err=$(head -3 /tmp/ps.err | tr '\n' ' ' | cut -c1-200)"
-          if [ ! -s /tmp/ps.txt ]; then
+          PSRC=0
+          /tmp/fvenv/bin/frida-ps -U > /tmp/ps.txt 2>/tmp/ps.err || PSRC=$?
+          echo "META|frida_ps_rc=$PSRC lines=$(wc -l < /tmp/ps.txt | tr -d ' ') err=$(head -2 /tmp/ps.err | tr '\n' ' ' | cut -c1-200)"
+          if [ "$PSRC" != "0" ] || [ ! -s /tmp/ps.txt ]; then
             echo "META|frida_server_failed"
-            adb shell tail -5 /data/local/tmp/fs.log 2>/dev/null || true
+            adb shell tail -5 /data/local/tmp/fs.log 2>/dev/null | tr -d '\r' || true
             exit 1
           fi
 
@@ -359,13 +374,18 @@ jobs:
           /tmp/fvenv/bin/python run_frida.py > "$RAW_LOG" 2>&1 &
           FRIDA_PID=$!
           echo "$FRIDA_PID" > /tmp/frida.pid
-          sleep 10
+          STARTED=0
+          for i in $(seq 1 30); do
+            if grep -q '^TRACE|START' "$RAW_LOG" 2>/dev/null; then STARTED=1; break; fi
+            if ! kill -0 "$FRIDA_PID" 2>/dev/null; then break; fi
+            sleep 3
+          done
           ALIVE=0
           if kill -0 "$FRIDA_PID" 2>/dev/null; then ALIVE=1; fi
-          echo "META|frida_pid=$FRIDA_PID alive=$ALIVE raw_size=$(wc -c < "$RAW_LOG" 2>/dev/null | tr -d ' ' || echo 0)"
+          echo "META|frida_pid=$FRIDA_PID alive=$ALIVE started=$STARTED raw_size=$(wc -c < "$RAW_LOG" 2>/dev/null | tr -d ' ' || echo 0)"
           echo "META|app_pid=$(adb shell pidof com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)"
-          grep -E '^TRACE\|(HOST|START|CONFIG|HOOKS|MODLOAD|IL2CPP|GGP_BASE|ERR)|JSERR' "$RAW_LOG" 2>/dev/null | head -15 || true
-          if ! grep -q '^TRACE|START' "$RAW_LOG" 2>/dev/null; then
+          grep -E '^TRACE\|(HOST|START|CONFIG|HOOKS|MODLOAD|IL2CPP|GGP_BASE|ERR)|JSERR' "$RAW_LOG" 2>/dev/null | head -20 || true
+          if [ "$STARTED" != "1" ]; then
             echo "META|frida_start_missing:"
             tail -12 "$RAW_LOG" 2>/dev/null | cut -c1-220 || true
             exit 1
