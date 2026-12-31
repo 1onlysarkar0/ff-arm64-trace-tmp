@@ -144,6 +144,7 @@ jobs:
         shell: bash
         env:
           ANDROID_I_WANT_MY_TCG: "yes"
+          ANDROID_EMULATOR_FEATURES: "-HVF"
         run: |
           set +x
           "$ANDROID_HOME/emulator/emulator" -avd ffarm64 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
@@ -172,6 +173,8 @@ jobs:
             echo "META|emulator_log_tail:"
             head -30 /tmp/emulator.log || true
             tail -25 /tmp/emulator.log || true
+            echo "META|emulator_log_filtered:"
+            grep -E 'QEMU|accel|HVF|TCG|tcg|hvf|kvm|failed|error' /tmp/emulator.log | tail -25 || true
             exit 1
           fi
           sleep 15
