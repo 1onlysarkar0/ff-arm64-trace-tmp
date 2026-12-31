@@ -224,10 +224,10 @@ jobs:
             echo "META|install_failed"
             exit 1
           fi
-          UID=$(adb shell dumpsys package com.dts.freefiremax 2>/dev/null | grep -m1 userId= | sed 's/.*userId=//' | tr -d '\r ' || true)
-          echo "META|app_uid=$UID"
-          echo "$UID" | grep -qE '^[0-9]+$' || { echo "META|uid_failed"; exit 1; }
-          echo "APP_UID=$UID" >> "$GITHUB_ENV"
+          AUID=$(adb shell dumpsys package com.dts.freefiremax 2>/dev/null | grep -m1 userId= | sed 's/.*userId=//' | tr -d '\r ' || true)
+          echo "META|app_uid=$AUID"
+          echo "$AUID" | grep -qE '^[0-9]+$' || { echo "META|uid_failed"; exit 1; }
+          echo "APP_UID=$AUID" >> "$GITHUB_ENV"
 
       - name: Guest injection (owned cached guest only)
         shell: bash
