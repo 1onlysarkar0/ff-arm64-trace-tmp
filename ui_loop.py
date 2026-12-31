@@ -128,15 +128,16 @@ def parse_and_tap(xml):
     return rc == 0, f"{group} {cx},{cy} ({desc})"
 
 
-# Fallback cycle for Unity/WebView surfaces not exposed via uiautomator (1080x1920 portrait)
-FALLBACK_CYCLE = [
-    (540, 1500), (540, 1620), (540, 1740), (540, 1820),
-    (540, 1350), (540, 1150), (540, 960), (540, 1700), (540, 1560),
+# Fallback cycle for Unity/WebView surfaces not exposed via uiautomator (portrait fractions)
+FALLBACK_FRACS = [
+    (0.5, 0.781), (0.5, 0.844), (0.5, 0.906), (0.5, 0.948),
+    (0.5, 0.703), (0.5, 0.599), (0.5, 0.5), (0.5, 0.885), (0.5, 0.8125),
 ]
 
 
 def fallback_tap(index):
-    x, y = FALLBACK_CYCLE[index % len(FALLBACK_CYCLE)]
+    fx, fy = FALLBACK_FRACS[index % len(FALLBACK_FRACS)]
+    x, y = int(W * fx), int(H * fy)
     rc, _, _ = adb(["shell", "input", "tap", str(x), str(y)], timeout=15)
     return rc == 0, f"fallback {x},{y}"
 

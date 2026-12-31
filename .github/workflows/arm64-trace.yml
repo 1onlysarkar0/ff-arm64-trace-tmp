@@ -8,44 +8,52 @@ permissions:
 
 jobs:
   trace:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    runs-on: macos-15
+    timeout-minutes: 45
     env:
       TARGET_PKG: com.dts.freefiremax
       RAW_LOG: /tmp/frida_raw.log
     steps:
-      - name: Print arch / hardware / kvm
+      - name: Print arch / hardware
         shell: bash
         run: |
           echo "META|arch=$(uname -m) kernel=$(uname -r)"
-          echo "META|cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')"
-          echo "META|runner=$RUNNER_OS mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
-          ls -l /dev/kvm 2>&1 || true
-          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm 2>/dev/null || true; fi
-          df -h / | tail -1
+          echo "META|cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
+          echo "META|ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo unknown) mem=$(sysctl -n hw.memsize 2>/dev/null || echo unknown)"
+          echo "META|runner=$RUNNER_OS"
+          sysctl -n kern.hv_support 2>&1 || true
 
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Free disk space + Setup Android SDK
+      - name: Setup Android SDK
         shell: bash
         run: |
           set +x
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL 2>/dev/null || true
-          sudo apt-get clean || true
-          echo "META|disk_after_cleanup=$(df -h / | awk 'NR==2{print $4}')"
-          SDK="$HOME/android-sdk"
-          mkdir -p "$SDK"
-          cd "$SDK"
-          echo "META|sdk=downloading_cmdline_tools_linux"
-          curl -fsSL -o cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-          unzip -qo cmdline-tools.zip -d "$SDK"
-          rm -f cmdline-tools.zip
-          mkdir -p "$SDK/cmdline-tools/latest"
-          cp -R "$SDK/cmdline-tools/bin" "$SDK/cmdline-tools/lib" "$SDK/cmdline-tools/NOTICE.txt" "$SDK/cmdline-tools/source.properties" "$SDK/cmdline-tools/latest/" 2>/dev/null || true
-          SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
-          AVDMGR="$SDK/cmdline-tools/latest/bin/avdmanager"
-          if [ ! -x "$SDKMGR" ] || [ ! -x "$AVDMGR" ]; then
+          export JAVA_HOME=$(/usr/libexec/java_home -v 17 2>/dev/null || /usr/libexec/java_home 2>/dev/null || echo "")
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "META|java_home=$JAVA_HOME"
+          SDK=""
+          for cand in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Library/Android/sdk" "$HOME/android-sdk"; do
+            if [ -n "$cand" ] && [ -d "$cand" ] && ls "$cand"/cmdline-tools/*/bin/sdkmanager >/dev/null 2>&1; then
+              SDK="$cand"
+              break
+            fi
+          done
+          if [ -z "$SDK" ]; then
+            SDK="$HOME/android-sdk"
+            mkdir -p "$SDK"
+            cd "$SDK"
+            echo "META|sdk=downloading_cmdline_tools"
+            curl -fsSL -o cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip
+            unzip -qo cmdline-tools.zip -d "$SDK"
+            rm -f cmdline-tools.zip
+            mkdir -p "$SDK/cmdline-tools/latest"
+            cp -R "$SDK/cmdline-tools/bin" "$SDK/cmdline-tools/lib" "$SDK/cmdline-tools/NOTICE.txt" "$SDK/cmdline-tools/source.properties" "$SDK/cmdline-tools/latest/" 2>/dev/null || true
+          fi
+          SDKMGR=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          AVDMGR=$(ls "$SDK"/cmdline-tools/*/bin/avdmanager 2>/dev/null | head -1)
+          if [ -z "$SDKMGR" ] || [ -z "$AVDMGR" ]; then
             echo "META|sdk_cmdline_tools_missing"
             exit 1
           fi
@@ -55,24 +63,26 @@ jobs:
           echo "AVDMGR=$AVDMGR" >> "$GITHUB_ENV"
           echo "$SDK/platform-tools" >> "$GITHUB_PATH"
           echo "$SDK/emulator" >> "$GITHUB_PATH"
-          echo "META|java=$(java -version 2>&1 | head -1)"
+          echo "META|sdk=$SDK sdkmanager=$SDKMGR"
 
       - name: Install SDK components
         shell: bash
         run: |
           set +x
+          export JAVA_HOME="${JAVA_HOME:-$(/usr/libexec/java_home 2>/dev/null || true)}"
           yes | "$SDKMGR" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
           echo "META|installing platform-tools emulator"
           yes | "$SDKMGR" --sdk_root="$ANDROID_HOME" "platform-tools" "emulator" > /tmp/sdkm_pt.log 2>&1 || { tail -15 /tmp/sdkm_pt.log; exit 1; }
+          "$SDKMGR" --version || true
           LIST=$("$SDKMGR" --sdk_root="$ANDROID_HOME" --list 2>/dev/null || true)
           IMAGE=""
-          if echo "$LIST" | grep -q "system-images;android-30;default;arm64-v8a"; then
-            IMAGE="system-images;android-30;default;arm64-v8a"
-          elif echo "$LIST" | grep -q "system-images;android-31;default;arm64-v8a"; then
-            IMAGE="system-images;android-31;default;arm64-v8a"
-          elif echo "$LIST" | grep -q "system-images;android-29;default;arm64-v8a"; then
-            IMAGE="system-images;android-29;default;arm64-v8a"
-          else
+          for api in 29 30 31; do
+            if echo "$LIST" | grep -q "system-images;android-$api;default;arm64-v8a"; then
+              IMAGE="system-images;android-$api;default;arm64-v8a"
+              break
+            fi
+          done
+          if [ -z "$IMAGE" ]; then
             echo "META|default_arm64_not_listed; candidates:"
             echo "$LIST" | grep -E "system-images.*arm64-v8a" | head -10 || true
             IMAGE="system-images;android-30;google_apis;arm64-v8a"
@@ -80,13 +90,14 @@ jobs:
           echo "META|image=$IMAGE"
           yes | "$SDKMGR" --sdk_root="$ANDROID_HOME" "$IMAGE" > /tmp/sdkm_img.log 2>&1 || { tail -20 /tmp/sdkm_img.log; exit 1; }
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          echo "META|sdk_installed disk_free=$(df -h / | awk 'NR==2{print $4}')"
+          ls -d "$ANDROID_HOME/system-images"/*/*/* 2>/dev/null | head -5 || true
           "$ANDROID_HOME/emulator/emulator" -version 2>&1 | head -3 || true
 
       - name: Create AVD
         shell: bash
         run: |
           set +x
+          export JAVA_HOME="${JAVA_HOME:-$(/usr/libexec/java_home 2>/dev/null || true)}"
           echo no | "$AVDMGR" create avd -n ffarm64 -k "$IMAGE" -d pixel_2 --force > /tmp/avd.log 2>&1 || true
           CFG="$HOME/.android/avd/ffarm64.avd/config.ini"
           if [ ! -f "$CFG" ]; then
@@ -104,9 +115,9 @@ jobs:
               "hw.ramSize": "3072",
               "hw.keyboard": "yes",
               "disk.dataPartition.size": "6G",
-              "hw.lcd.width": "1080",
-              "hw.lcd.height": "1920",
-              "hw.lcd.density": "420",
+              "hw.lcd.width": "540",
+              "hw.lcd.height": "960",
+              "hw.lcd.density": "240",
               "hw.gpu.enabled": "yes",
               "hw.gpu.mode": "swiftshader_indirect",
               "hw.cpu.ncore": "2",
@@ -129,16 +140,16 @@ jobs:
           PY
           echo "META|avd=ready image=$IMAGE"
 
-      - name: Boot emulator
+      - name: Boot emulator (software TCG)
         shell: bash
         run: |
           set +x
           "$ANDROID_HOME/emulator/emulator" -avd ffarm64 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
-            -gpu swiftshader_indirect -memory 3072 -cores 2 -camera-back none -camera-front none > /tmp/emulator.log 2>&1 &
+            -accel off -gpu swiftshader_indirect -memory 3072 -cores 2 -camera-back none -camera-front none > /tmp/emulator.log 2>&1 &
           EMU_PID=$!
           echo "$EMU_PID" > /tmp/emu.pid
           BOOTED=0
-          END=$((SECONDS + 480))
+          END=$((SECONDS + 720))
           while [ $SECONDS -lt $END ]; do
             if ! kill -0 "$EMU_PID" 2>/dev/null; then
               echo "META|emulator_died"
@@ -154,14 +165,14 @@ jobs:
             fi
             sleep 5
           done
-          echo "META|booted=$BOOTED"
+          echo "META|booted=$BOOTED elapsed_boot_s=$SECONDS"
           if [ "$BOOTED" != "1" ]; then
             echo "META|emulator_log_tail:"
-            head -25 /tmp/emulator.log || true
-            tail -20 /tmp/emulator.log || true
+            head -30 /tmp/emulator.log || true
+            tail -25 /tmp/emulator.log || true
             exit 1
           fi
-          sleep 10
+          sleep 15
           adb shell input keyevent 82 >/dev/null 2>&1 || true
           adb shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
           adb shell settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
@@ -232,7 +243,7 @@ jobs:
             echo "META|guest_extract_failed"
             exit 1
           fi
-          echo "META|guest_extract_sizes=$(stat -c '%s' /tmp/gstage/garena_prefs.xml),$(stat -c '%s' /tmp/gstage/guest100067.dat)"
+          echo "META|guest_extract_sizes=$(stat -f '%z' /tmp/gstage/garena_prefs.xml),$(stat -f '%z' /tmp/gstage/guest100067.dat)"
           adb push /tmp/gstage/garena_prefs.xml /data/local/tmp/garena_prefs.xml >/dev/null
           adb push /tmp/gstage/guest100067.dat /data/local/tmp/guest100067.dat >/dev/null
           adb shell "mkdir -p /data/data/com.dts.freefiremax/shared_prefs && cp /data/local/tmp/garena_prefs.xml /data/data/com.dts.freefiremax/shared_prefs/garena_prefs.xml && cp /data/local/tmp/guest100067.dat /data/data/com.dts.freefiremax/shared_prefs/guest100067.dat && chown -R ${APP_UID}:${APP_UID} /data/data/com.dts.freefiremax/shared_prefs && chmod 660 /data/data/com.dts.freefiremax/shared_prefs/garena_prefs.xml /data/data/com.dts.freefiremax/shared_prefs/guest100067.dat && (restorecon -RF /data/data/com.dts.freefiremax/shared_prefs || true) && rm -f /data/local/tmp/garena_prefs.xml /data/local/tmp/guest100067.dat"
@@ -357,6 +368,10 @@ jobs:
 
       - name: UI automation loop
         shell: bash
+        env:
+          UI_W: "540"
+          UI_H: "960"
+          CAP_SECS: "780"
         run: |
           set +x
           export ADB=adb
