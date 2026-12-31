@@ -57,4 +57,4 @@ function tryInstall() {
   }
 }
 
-setImmediate(tryInstall);
+tryInstall();

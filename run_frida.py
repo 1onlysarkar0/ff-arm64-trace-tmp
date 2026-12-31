@@ -2,17 +2,24 @@
 """Host-side Frida launcher for trace_arm64_ggp.js.
 
 Modes (FRIDA_MODE env):
-  spawn_extend (default) attach to system_server, load extend_ams_timeout.js to
-                       extend the AMS start timeout, then spawn the target app
-                       (suspended), attach, resume, load script.
-  spawn                spawn app suspended, attach, load script, resume.
+  spawn_extend (default) try to attach to system_server and load
+                       extend_ams_timeout.js to extend the AMS start timeout;
+                       the hook is non-fatal: on any failure print hook_fail
+                       and continue to a fast spawn without the hook. After the
+                       hook attempt frida-server is restarted so the device
+                       connection is clean for the real trace. Then spawn the
+                       target app (suspended), attach (with retry), resume,
+                       load script.
+  spawn                spawn app suspended, attach (with retry), load script,
+                       resume.
   attach               force-stop + launch app via adb monkey, poll pidof,
                        attach, load script, keep session live (no resume).
 
 Spawn flow minimizes the AMS start-timeout window:
-  dev.spawn([PKG]) -> dev.attach(pid) -> register detached -> create_script ->
-  register message -> print TRACE|HOST|resuming -> dev.resume(pid) ->
-  print TRACE|HOST|resumed -> script.load() -> print TRACE|HOST|script_loaded ->
+  dev.spawn([PKG]) -> (brief settle) -> dev.attach(pid) [retry] ->
+  register detached -> create_script -> register message ->
+  print TRACE|HOST|resuming -> dev.resume(pid) -> print TRACE|HOST|resumed ->
+  script.load() -> print TRACE|HOST|script_loaded ->
   print TRACE|HOST|ready.
 
 Handles JS send {type:"stop"} cleanly: detach trace session and exit 0.
@@ -31,7 +38,7 @@ SCRIPT_PATH = os.environ.get("FRIDA_SCRIPT", "trace_arm64_ggp.js")
 MODE = os.environ.get("FRIDA_MODE", "spawn_extend").strip().lower()
 ADB = os.environ.get("ADB", "adb")
 AMS_HOOK_SCRIPT = os.environ.get("AMS_HOOK_SCRIPT", "extend_ams_timeout.js")
-AMS_HOOK_WAIT = float(os.environ.get("AMS_HOOK_WAIT", "30"))
+AMS_HOOK_WAIT = float(os.environ.get("AMS_HOOK_WAIT", "15"))
 
 
 def adb(*args, timeout=15):
@@ -65,6 +72,42 @@ def find_pid(timeout=45.0):
     return None
 
 
+def restart_frida_server():
+    """Restart frida-server on the device to guarantee a clean connection."""
+    try:
+        adb("shell", "pkill", "frida-server", timeout=10)
+    except Exception:
+        pass
+    try:
+        adb("shell", "pkill", "frida-helper", timeout=10)
+    except Exception:
+        pass
+    time.sleep(1.0)
+    try:
+        adb(
+            "shell",
+            "nohup",
+            "/data/local/tmp/frida-server",
+            ">/data/local/tmp/fs.log",
+            "2>&1",
+            "</dev/null",
+            "&",
+            timeout=10,
+        )
+    except Exception:
+        pass
+    # wait for frida-server to appear
+    for _ in range(20):
+        try:
+            ps = adb("shell", "ps", "-A", timeout=10).stdout or ""
+        except Exception:
+            ps = ""
+        if "frida-server" in ps:
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def launch_attach(dev):
     try:
         adb("shell", "am", "force-stop", PKG, timeout=15)
@@ -88,14 +131,12 @@ def launch_attach(dev):
 
 
 def attach_ams_timeout_hook(dev, t0):
-    """Attach to system_server and load extend_ams_timeout.js.
+    """Best-effort: attach to system_server and load extend_ams_timeout.js.
 
-    Returns (session, script) on success, or (None, None) on failure (caller
-    continues without the hook). Prints compact TRACE|SYS lines.
+    Always returns (None, None); any session is detached before returning so it
+    can never destabilize the later trace session. Prints compact TRACE|SYS
+    lines. Non-fatal.
     """
-    session = None
-    script = None
-    ready = {"flag": False}
     try:
         r = adb("shell", "pidof", "system_server", timeout=10)
         out = (r.stdout or "").strip()
@@ -119,6 +160,7 @@ def attach_ams_timeout_hook(dev, t0):
         except Exception as e:
             print("TRACE|SYS|hook_fail=read_script_err=" + type(e).__name__, flush=True)
             return None, None
+        session = None
         try:
             session = dev.attach(ss_pid)
         except Exception as e:
@@ -126,12 +168,12 @@ def attach_ams_timeout_hook(dev, t0):
             return None, None
         print("TRACE|SYS|attached_system_server pid=" + str(ss_pid) + " elapsed=%.1f" % (now() - t0), flush=True)
         script = session.create_script(ams_source)
+        ready = {"flag": False}
 
         def on_ams_message(message, data):
             try:
                 if message.get("type") == "log":
-                    payload = message.get("payload", "")
-                    s = str(payload)
+                    s = str(message.get("payload", ""))
                     print("TRACE|SYS|" + s, flush=True)
                     if "SYS|AMS_HOOK_READY" in s:
                         ready["flag"] = True
@@ -145,31 +187,40 @@ def attach_ams_timeout_hook(dev, t0):
             script.load()
         except Exception as e:
             print("TRACE|SYS|hook_fail=load_err=" + type(e).__name__, flush=True)
-            try:
-                session.detach()
-            except Exception:
-                pass
             return None, None
         deadline = time.time() + AMS_HOOK_WAIT
         while time.time() < deadline and not ready["flag"]:
             time.sleep(0.2)
         if not ready["flag"]:
             print("TRACE|SYS|hook_fail=ready_timeout elapsed=%.1f" % (now() - t0), flush=True)
-            try:
-                session.detach()
-            except Exception:
-                pass
-            return None, None
-        print("TRACE|SYS|hook_ready elapsed=%.1f" % (now() - t0), flush=True)
+        else:
+            print("TRACE|SYS|hook_ready elapsed=%.1f" % (now() - t0), flush=True)
         return session, script
     except Exception as e:
         print("TRACE|SYS|hook_fail=" + type(e).__name__ + ": " + str(e)[:200], flush=True)
-        try:
-            if session is not None:
-                session.detach()
-        except Exception:
-            pass
         return None, None
+
+
+def attach_with_retry(dev, pid, retries=7, delay=1.0, t0=None):
+    last = None
+    for i in range(retries):
+        try:
+            return dev.attach(pid)
+        except Exception as e:
+            last = e
+            if i < retries - 1:
+                time.sleep(delay)
+    raise last
+
+
+def spawn_flow(dev, t0):
+    print("TRACE|HOST|spawning pkg=" + PKG + " elapsed=%.1f" % (now() - t0), flush=True)
+    pid = dev.spawn([PKG], timeout=90)
+    print("TRACE|HOST|spawned pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
+    time.sleep(0.5)
+    session = attach_with_retry(dev, pid, t0=t0)
+    print("TRACE|HOST|attached pid=" + str(pid) + " mode=spawn elapsed=%.1f" % (now() - t0), flush=True)
+    return pid, session
 
 
 def main():
@@ -181,10 +232,15 @@ def main():
     dev = frida.get_usb_device(timeout=45)
     print("TRACE|HOST|device=" + str(dev.id) + " name=" + str(dev.name) + " elapsed=%.1f" % (now() - t0), flush=True)
 
-    ams_session = None
-    ams_script = None
     if MODE == "spawn_extend":
-        ams_session, ams_script = attach_ams_timeout_hook(dev, t0)
+        attach_ams_timeout_hook(dev, t0)
+        # Always restart frida-server after the hook attempt so the device
+        # connection is clean for the real trace, whether the hook succeeded
+        # or failed (instrumenting system_server can wedge frida-server).
+        print("TRACE|HOST|restarting_frida_server_before_spawn elapsed=%.1f" % (now() - t0), flush=True)
+        restart_frida_server()
+        dev = frida.get_usb_device(timeout=45)
+        print("TRACE|HOST|device_reconnected elapsed=%.1f" % (now() - t0), flush=True)
 
     detached = {"flag": False}
     stop = {"flag": False}
@@ -195,11 +251,7 @@ def main():
         session = dev.attach(pid)
         print("TRACE|HOST|attached pid=" + str(pid) + " mode=attach elapsed=%.1f" % (now() - t0), flush=True)
     else:
-        print("TRACE|HOST|spawning pkg=" + PKG + " elapsed=%.1f" % (now() - t0), flush=True)
-        pid = dev.spawn([PKG], timeout=90)
-        print("TRACE|HOST|spawned pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
-        session = dev.attach(pid)
-        print("TRACE|HOST|attached pid=" + str(pid) + " mode=spawn elapsed=%.1f" % (now() - t0), flush=True)
+        pid, session = spawn_flow(dev, t0)
 
     def on_detached(reason, crash=None):
         detached["flag"] = True
@@ -235,13 +287,13 @@ def main():
     script = session.create_script(source)
     script.on("message", on_message)
     print("TRACE|HOST|loading_script elapsed=%.1f" % (now() - t0), flush=True)
-    script.load()
-    print("TRACE|HOST|script_loaded pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
     if MODE != "attach":
         print("TRACE|HOST|resuming pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
         dev.resume(pid)
         print("TRACE|HOST|resumed pid=" + str(pid) + " resumed=1 elapsed=%.1f" % (now() - t0), flush=True)
-    else:
+    script.load()
+    print("TRACE|HOST|script_loaded pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
+    if MODE == "attach":
         print("TRACE|HOST|attach_mode_no_resume pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
     print("TRACE|HOST|ready pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
 
@@ -251,26 +303,15 @@ def main():
             session.detach()
         except Exception:
             pass
-        try:
-            if ams_session is not None:
-                ams_session.detach()
-        except Exception:
-            pass
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, handle_term)
     signal.signal(signal.SIGINT, handle_term)
 
-    # Keep the session alive until killed, app detaches/exits, or JS stop.
     while not detached["flag"] and not stop["flag"]:
         time.sleep(1.0)
     try:
         session.detach()
-    except Exception:
-        pass
-    try:
-        if ams_session is not None:
-            ams_session.detach()
     except Exception:
         pass
     if stop["flag"]:
