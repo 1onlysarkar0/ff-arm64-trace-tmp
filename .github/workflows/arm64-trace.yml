@@ -423,6 +423,7 @@ jobs:
         run: |
           set +x
           export FRIDA_SCRIPT=trace_arm64_ggp.js
+          adb logcat -c >/dev/null 2>&1 || true
           /tmp/fvenv/bin/python run_frida.py > "$RAW_LOG" 2>&1 &
           FRIDA_PID=$!
           echo "$FRIDA_PID" > /tmp/frida.pid
@@ -445,7 +446,9 @@ jobs:
             echo "META|ps_frida_app:"
             adb shell "ps -A | grep -E 'frida|freefire'" 2>/dev/null | tr -d '\r' | head -5 || true
             echo "META|logcat_crash:"
-            adb logcat -d -t 400 2>/dev/null | grep -E 'Frida|frida|Fatal signal|FATAL EXCEPTION|Abort message|>>> com\.dts\.freefiremax|DEBUG.*freefire' | tail -25 | cut -c1-220 || true
+            adb logcat -d -b crash -t 60 2>/dev/null | tr -d '\r' | cut -c1-260 || true
+            echo "META|logcat_main:"
+            adb logcat -d -t 800 2>/dev/null | grep -E 'Frida|frida|freefire|Fatal signal|FATAL EXCEPTION|Abort message|lmkd|am_proc_died|am_kill' | tail -25 | tr -d '\r' | cut -c1-220 || true
             echo "META|tombstones:"
             adb shell "ls -l /data/tombstones 2>/dev/null | tail -3" 2>/dev/null | tr -d '\r' || true
             exit 1
@@ -470,18 +473,38 @@ jobs:
         run: |
           set +x
           RAW="$RAW_LOG"
-          echo "META|trace_lines=$(grep -cE '^(TRACE|SUMMARY)\|' "$RAW" 2>/dev/null || echo 0)"
-          echo "META|k94=$(grep -c 'ENTER|KALBAKOLACF' "$RAW" 2>/dev/null || echo 0) k108=$(grep -c 'ENTER|FBFCOJBFBFP' "$RAW" 2>/dev/null || echo 0)"
-          echo "META|sym86=$(grep -c 'ENTER|SYM86_DISP' "$RAW" 2>/dev/null || echo 0) sym87=$(grep -c 'ENTER|SYM87_DISP' "$RAW" 2>/dev/null || echo 0) magic=$(grep -c 'SUMMARY|MAGIC' "$RAW" 2>/dev/null || echo 0)"
-          echo "META|ispatched32=$(grep -E 'ISPATCHED\|id=0x32 ' "$RAW" 2>/dev/null | tail -3 | tr '\n' ';' || true)"
-          echo "META|ispatched3f=$(grep -E 'ISPATCHED\|id=0x3f ' "$RAW" 2>/dev/null | tail -3 | tr '\n' ';' || true)"
+          C_TL=$(grep -cE '^(TRACE|SUMMARY)\|' "$RAW" 2>/dev/null || true)
+          C94=$(grep -c 'ENTER|KALBAKOLACF' "$RAW" 2>/dev/null || true)
+          C108=$(grep -c 'ENTER|FBFCOJBFBFP' "$RAW" 2>/dev/null || true)
+          C86=$(grep -c 'ENTER|SYM86_DISP' "$RAW" 2>/dev/null || true)
+          C87=$(grep -c 'ENTER|SYM87_DISP' "$RAW" 2>/dev/null || true)
+          CMAG=$(grep -c 'SUMMARY|MAGIC' "$RAW" 2>/dev/null || true)
+          echo "META|trace_lines=${C_TL:-0} k94=${C94:-0} k108=${C108:-0} sym86=${C86:-0} sym87=${C87:-0} magic=${CMAG:-0}"
+          echo "META|ispatched32=$(grep -E 'ISPATCHED\|id=0x32 ' "$RAW" 2>/dev/null | tail -3 | tr '\n' ';' | cut -c1-300 || true)"
+          echo "META|ispatched3f=$(grep -E 'ISPATCHED\|id=0x3f ' "$RAW" 2>/dev/null | tail -3 | tr '\n' ';' | cut -c1-300 || true)"
           echo "META|last_tick=$(grep -E '^SUMMARY\|tick' "$RAW" 2>/dev/null | tail -1 | cut -c1-300 || true)"
           echo "META|focus=$(adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr '\n' ' ' | cut -c1-260 || true)"
-          if [ "$(grep -c 'ENTER|KALBAKOLACF' "$RAW" 2>/dev/null || echo 0)" = "0" ]; then
-            echo "META|errors:"
-            grep -E '^TRACE\|(ERR|JSERR|HOST\|fatal)|Fatal signal|FATAL EXCEPTION' "$RAW" 2>/dev/null | head -10 | cut -c1-220 || true
-            echo "META|crash_lines:"
-            adb logcat -d -t 500 2>/dev/null | grep -E 'Fatal signal|FATAL EXCEPTION|AndroidRuntime|Abort message|>>> com\.dts\.freefiremax' | head -10 | cut -c1-200 || true
+          echo "META|errors:"
+          grep -E '^TRACE\|(ERR|JSERR|HOST\|fatal)' "$RAW" 2>/dev/null | head -12 | cut -c1-240 || true
+          echo "META|crash_buffer:"
+          adb logcat -d -b crash -t 120 2>/dev/null | tr -d '\r' | cut -c1-260 || true
+          echo "META|main_log:"
+          adb logcat -d -t 2000 2>/dev/null | grep -E 'com\.dts\.freefiremax|freefire|Fatal signal|FATAL EXCEPTION|Abort message|lmkd|am_proc_died|am_kill|ANR in|Frida|frida' | tail -45 | tr -d '\r' | cut -c1-240 || true
+          if [ "${C94:-0}" = "0" ]; then
+            echo "META|baseline_begin"
+            adb shell am force-stop com.dts.freefiremax >/dev/null 2>&1 || true
+            adb logcat -c >/dev/null 2>&1 || true
+            adb shell monkey -p com.dts.freefiremax -c android.intent.category.LAUNCHER 1 > /tmp/baseline_monkey.log 2>&1 || true
+            sleep 55
+            BPID=$(adb shell pidof com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)
+            echo "META|baseline_pid=$BPID"
+            echo "META|baseline_focus=$(adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr '\n' ' ' | tr -d '\r' | cut -c1-240 || true)"
+            echo "META|baseline_crash_log:"
+            adb logcat -d -b crash -t 90 2>/dev/null | tr -d '\r' | cut -c1-260 || true
+            echo "META|baseline_main_log:"
+            adb logcat -d -t 2000 2>/dev/null | grep -E 'com\.dts\.freefiremax|freefire|Fatal signal|FATAL EXCEPTION|Abort message|lmkd|am_proc_died|am_kill|ANR in' | tail -40 | tr -d '\r' | cut -c1-240 || true
+            if [ -n "$BPID" ]; then echo "META|baseline_alive=1"; else echo "META|baseline_dead=1"; fi
+            adb shell am force-stop com.dts.freefiremax >/dev/null 2>&1 || true
           fi
 
       - name: Produce summary artifact
@@ -495,15 +518,9 @@ jobs:
             grep -E '^(TRACE|SUMMARY|UI)\|' "$RAW_LOG" 2>/dev/null | head -n 40000
           } > trace_arm64_summary.log
           echo "META|summary_lines=$(wc -l < trace_arm64_summary.log | tr -d ' ')"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: trace_arm64_summary
-          path: trace_arm64_summary.log
-          retention-days: 1
-          if-no-files-found: ignore
+          echo "SUMMARY_BEGIN"
+          cat trace_arm64_summary.log
+          echo "SUMMARY_END"
 
       - name: Cleanup
         if: always()
