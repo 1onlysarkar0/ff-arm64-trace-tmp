@@ -256,6 +256,38 @@ jobs:
           rm -f /tmp/guest.enc /tmp/guest.tar.gz
           rm -rf /tmp/gstage
 
+      - name: No-Frida baseline launch
+        shell: bash
+        run: |
+          set +x
+          echo "META|baseline_begin"
+          # Backup guest prefs + dat to /data/local/tmp/gbak (chmod 600).
+          adb shell "mkdir -p /data/local/tmp/gbak && cp /data/data/com.dts.freefiremax/shared_prefs/garena_prefs.xml /data/local/tmp/gbak/garena_prefs.xml && cp /data/data/com.dts.freefiremax/shared_prefs/guest100067.dat /data/local/tmp/gbak/guest100067.dat && chmod 600 /data/local/tmp/gbak/garena_prefs.xml /data/local/tmp/gbak/guest100067.dat" >/dev/null 2>&1 || true
+          adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
+          adb logcat -c >/dev/null 2>&1 || true
+          adb shell monkey -p "$TARGET_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+          BASE_PID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | head -1 || true)
+          BASE_FOCUS=$(adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr '\n' ' ' | cut -c1-200 || true)
+          sleep 55
+          BASE_ALIVE_PID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | head -1 || true)
+          BASE_ALIVE_FOCUS=$(adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr '\n' ' ' | cut -c1-200 || true)
+          echo "META|baseline_pid=$BASE_PID focus=$BASE_FOCUS alive_pid=$BASE_ALIVE_PID alive_focus=$BASE_ALIVE_FOCUS"
+          echo "META|baseline_crash_logs:"
+          adb logcat -d -t 3000 2>/dev/null | grep -E ' (CRASH|DEBUG|libc|libl64|libc64|tombstoned|crash_dump|AndroidRuntime|Unity) *:' | tail -80 | tr -d '\r' | cut -c1-260 || true
+          echo "META|baseline_crash_buffer:"
+          adb logcat -d -b crash -t 80 2>/dev/null | tr -d '\r' | cut -c1-260 || true
+          echo "META|baseline_tombstones:"
+          adb shell "ls -l /data/tombstones 2>/dev/null | tail -5" 2>/dev/null | tr -d '\r' || true
+          TS_LATEST=$(adb shell "ls -t /data/tombstones 2>/dev/null | head -1" | tr -d '\r' || true)
+          if [ -n "$TS_LATEST" ]; then
+            adb shell "cat /data/tombstones/$TS_LATEST 2>/dev/null" | grep -E 'signal|Abort message|backtrace|#[0-9]+ pc|pid:|tid:|Cause:' | head -30 | tr -d '\r' | cut -c1-200 || true
+          fi
+          # Restore backup files with original APP_UID ownership/chmod660/restorecon.
+          adb shell "cp /data/local/tmp/gbak/garena_prefs.xml /data/data/com.dts.freefiremax/shared_prefs/garena_prefs.xml && cp /data/local/tmp/gbak/guest100067.dat /data/data/com.dts.freefiremax/shared_prefs/guest100067.dat && chown -R ${APP_UID}:${APP_UID} /data/data/com.dts.freefiremax/shared_prefs && chmod 660 /data/data/com.dts.freefiremax/shared_prefs/garena_prefs.xml /data/data/com.dts.freefiremax/shared_prefs/guest100067.dat && (restorecon -RF /data/data/com.dts.freefiremax/shared_prefs || true) && rm -rf /data/local/tmp/gbak" >/dev/null 2>&1 || true
+          adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
+          echo "META|baseline_end"
+          # Never fail the workflow just because baseline died.
+
       - name: Frida server
         shell: bash
         env:
@@ -367,7 +399,7 @@ jobs:
           set +x
           set +e
           export FRIDA_SCRIPT=trace_arm64_ggp.js
-          export FRIDA_MODE=spawn_extend
+          export FRIDA_MODE=spawn
           echo "META|cpu_cores=$(adb shell nproc 2>/dev/null | tr -d '\r' || true) load=$(adb shell cat /proc/loadavg 2>/dev/null | tr -d '\r' | cut -c1-80 || true)"
           restart_frida() {
             adb shell "pkill frida-server" >/dev/null 2>&1 || true
@@ -395,6 +427,12 @@ jobs:
               if ! kill -0 "$fpid" 2>/dev/null; then break; fi
               sleep 2
             done
+            # Launch UI automation loop concurrently as soon as trace is ready.
+            if [ "$ready" = "1" ]; then
+              nohup env ADB=adb RAW_LOG="$RAW_LOG" UI_W=540 UI_H=960 CAP_SECS=900 python3 ui_loop.py > /tmp/ui.log 2>&1 &
+              echo $! > /tmp/ui.pid
+              echo "META|ui_loop_started pid=$(cat /tmp/ui.pid)"
+            fi
             sleep 3
             local alive=0
             if kill -0 "$fpid" 2>/dev/null; then alive=1; fi
@@ -419,14 +457,23 @@ jobs:
             : > "$RAW_LOG"
             adb logcat -c >/dev/null 2>&1 || true
             echo "META|spawn_attempt=$attempt begin"
-            MODE="spawn_extend"
-            if [ "$attempt" -eq 2 ]; then MODE="spawn"; fi
+            MODE="spawn"
             if run_attempt "$MODE" "$RAW_LOG"; then
               SUCCESS=1
               echo "META|spawn_attempt_ok=$attempt mode=$MODE"
               break
             fi
             echo "META|spawn_attempt_failed=$attempt mode=$MODE"
+            # Kill UI loop pid on attempt failure before retry.
+            if [ -f /tmp/ui.pid ]; then
+              UIPID=$(cat /tmp/ui.pid 2>/dev/null || true)
+              if [ -n "$UIPID" ] && kill -0 "$UIPID" 2>/dev/null; then
+                kill "$UIPID" 2>/dev/null || true
+                sleep 1
+                kill -9 "$UIPID" 2>/dev/null || true
+              fi
+              rm -f /tmp/ui.pid
+            fi
             cp "$RAW_LOG" "/tmp/frida_spawn_${attempt}.log" 2>/dev/null || true
             echo "META|spawn_fail_log_tail:"
             grep -E '^TRACE\|(HOST|START|SYS|ERR)|JSERR' "$RAW_LOG" 2>/dev/null | tail -16 | cut -c1-220 || true
@@ -443,6 +490,15 @@ jobs:
           if [ "$SUCCESS" != "1" ]; then
             echo "META|frida_start_missing:"
             tail -20 "$RAW_LOG" 2>/dev/null | cut -c1-240 || true
+            echo "META|broad_crash_logs:"
+            adb logcat -d -t 6000 2>/dev/null | grep -E ' (CRASH|DEBUG|libc|libl64|libc64|tombstoned|crash_dump|AndroidRuntime|Unity) *:' | tail -200 | cut -c1-260 || true
+            echo "META|tombstones_ls:"
+            adb shell "ls -l /data/tombstones 2>/dev/null | tail -5" 2>/dev/null | tr -d '\r' || true
+            TS_LATEST=$(adb shell "ls -t /data/tombstones 2>/dev/null | head -1" | tr -d '\r' || true)
+            if [ -n "$TS_LATEST" ]; then
+              echo "META|latest_tombstone=$TS_LATEST"
+              adb shell "cat /data/tombstones/$TS_LATEST 2>/dev/null" | grep -E 'signal|Abort message|backtrace|#[0-9]+ pc|pid:|tid:|Cause:' | head -30 | tr -d '\r' | cut -c1-200 || true
+            fi
             echo "META|fs_log_tail:"
             adb shell tail -30 /data/local/tmp/fs.log 2>/dev/null | tr -d '\r' | cut -c1-240 || true
             echo "META|ps_frida_app:"
@@ -470,8 +526,23 @@ jobs:
           set +x
           export ADB=adb
           export RAW_LOG
-          python3 ui_loop.py || true
+          if [ -f /tmp/ui.pid ]; then
+            UIPID=$(cat /tmp/ui.pid 2>/dev/null || true)
+            if [ -n "$UIPID" ] && kill -0 "$UIPID" 2>/dev/null; then
+              echo "META|ui_loop_waiting pid=$UIPID"
+              # UIPID is not a child of this step shell; poll until it exits.
+              while kill -0 "$UIPID" 2>/dev/null; do sleep 2; done
+            else
+              echo "META|ui_loop_stale_pid removing"
+              rm -f /tmp/ui.pid
+              python3 ui_loop.py || true
+            fi
+          else
+            python3 ui_loop.py || true
+          fi
           echo "META|after_ui_app_pid=$(adb shell pidof com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)"
+          echo "META|ui_log_ui_lines:"
+          grep -E '^UI\|' /tmp/ui.log 2>/dev/null | tail -40 | cut -c1-200 || true
           sleep 6
 
       - name: Redacted diagnostics
@@ -492,6 +563,15 @@ jobs:
           echo "META|focus=$(adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr '\n' ' ' | cut -c1-260 || true)"
           echo "META|errors:"
           grep -E '^TRACE\|(ERR|JSERR|HOST\|fatal)' "$RAW" 2>/dev/null | head -12 | cut -c1-240 || true
+          echo "META|broad_crash_logs:"
+          adb logcat -d -t 6000 2>/dev/null | grep -E ' (CRASH|DEBUG|libc|libl64|libc64|tombstoned|crash_dump|AndroidRuntime|Unity) *:' | tail -200 | cut -c1-260 || true
+          echo "META|tombstones_ls:"
+          adb shell "ls -l /data/tombstones 2>/dev/null | tail -5" 2>/dev/null | tr -d '\r' || true
+          TS_LATEST=$(adb shell "ls -t /data/tombstones 2>/dev/null | head -1" | tr -d '\r' || true)
+          if [ -n "$TS_LATEST" ]; then
+            echo "META|latest_tombstone=$TS_LATEST"
+            adb shell "cat /data/tombstones/$TS_LATEST 2>/dev/null" | grep -E 'signal|Abort message|backtrace|#[0-9]+ pc|pid:|tid:|Cause:' | head -30 | tr -d '\r' | cut -c1-200 || true
+          fi
           echo "META|crash_buffer:"
           adb logcat -d -b crash -t 120 2>/dev/null | tr -d '\r' | cut -c1-260 || true
           echo "META|main_log:"
@@ -512,12 +592,20 @@ jobs:
           cat trace_arm64_summary.log
           echo "SUMMARY_END"
 
+      - name: Upload trace summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-trace-summary
+          path: trace_arm64_summary.log
+
       - name: Cleanup
         if: always()
         shell: bash
         run: |
           set +x
           if [ -f /tmp/frida.pid ]; then kill "$(cat /tmp/frida.pid)" 2>/dev/null || true; fi
+          if [ -f /tmp/ui.pid ]; then kill "$(cat /tmp/ui.pid)" 2>/dev/null || true; fi
           adb shell pkill -f frida-server >/dev/null 2>&1 || true
           adb emu kill >/dev/null 2>&1 || true
           rm -f /tmp/guest.enc /tmp/guest.tar.gz /tmp/frida-server /tmp/frida-server.xz /tmp/frida-server.gz 2>/dev/null || true

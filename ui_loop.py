@@ -214,10 +214,14 @@ def main():
     last = ""
     last_focus = ""
     gone_checks = 0
-    last_dump = -999
+    last_dump = 0
     dump_interval = 4
-    rot = detect_orientation()
-    print(f"UI|init screen={W}x{H} rot={rot} cap={CAP_SECS}", flush=True)
+    print(f"UI|init screen={W}x{H} cap={CAP_SECS}", flush=True)
+
+    # Wait for the app to launch for up to 180s without exiting. Once seen,
+    # exit after 2 missing checks as before.
+    app_seen = False
+    launch_deadline = time.time() + 180.0
 
     while time.time() < deadline:
         has94, has108 = hit_check()
@@ -226,9 +230,8 @@ def main():
             print("UI|stop both-wrapper-hits", flush=True)
             return 0
 
-        if loop_i > 0 and loop_i % 10 == 0:
-            detect_orientation()
-
+        # focused() is cheap-ish and updates W/H from window cur=WxH; call
+        # it every 4 loops to keep heavy calls bounded.
         if loop_i == 0 or loop_i % 4 == 0:
             foc = focused()
             if foc != last_focus:
@@ -238,7 +241,18 @@ def main():
             foc = last_focus
         anr = ("not responding" in foc.lower()) or ("application not responding" in foc.lower())
 
-        if not app_alive():
+        alive = app_alive()
+        if alive:
+            app_seen = True
+            gone_checks = 0
+        else:
+            if not app_seen:
+                if time.time() > launch_deadline:
+                    print("UI|stop app-launch-timeout", flush=True)
+                    return 0
+                time.sleep(POLL)
+                loop_i += 1
+                continue
             gone_checks += 1
             if gone_checks >= 2:
                 print("UI|stop app-not-running", flush=True)
@@ -246,7 +260,6 @@ def main():
             time.sleep(POLL)
             loop_i += 1
             continue
-        gone_checks = 0
 
         ok = False
         detail = ""

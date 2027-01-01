@@ -2,15 +2,11 @@
 """Host-side Frida launcher for trace_arm64_ggp.js.
 
 Modes (FRIDA_MODE env):
-  spawn_extend (default) attach to system_server and keep extend_ams_timeout.js
-                       loaded (same frida-server connection, NO restart) so AMS
-                       uses the 1200s wrapper timeout for the target app; then
-                       spawn the target app (suspended), attach (with retry),
-                       resume, load script. Hook failure is non-fatal.
-  spawn                spawn app suspended, attach (with retry), resume,
-                       load script.
-  attach               force-stop + launch app via adb monkey, poll pidof,
-                       attach, load script, keep session live (no resume).
+  spawn (default)  spawn app suspended, attach (with retry), resume,
+                   load script. Hook failure is non-fatal.
+  spawn_extend     alias to spawn (no AMS timeout hook is installed).
+  attach           force-stop + launch app via adb monkey, poll pidof,
+                   attach, load script, keep session live (no resume).
 
 Spawn flow minimizes the AMS start-timeout window:
   dev.spawn([PKG]) -> (brief settle) -> dev.attach(pid) [retry] ->
@@ -32,7 +28,7 @@ import frida
 
 PKG = os.environ.get("TARGET_PKG", "com.dts.freefiremax")
 SCRIPT_PATH = os.environ.get("FRIDA_SCRIPT", "trace_arm64_ggp.js")
-MODE = os.environ.get("FRIDA_MODE", "spawn_extend").strip().lower()
+MODE = os.environ.get("FRIDA_MODE", "spawn").strip().lower()
 ADB = os.environ.get("ADB", "adb")
 AMS_HOOK_SCRIPT = os.environ.get("AMS_HOOK_SCRIPT", "extend_ams_timeout.js")
 AMS_HOOK_WAIT = float(os.environ.get("AMS_HOOK_WAIT", "15"))
@@ -241,12 +237,7 @@ def main():
 
     ams_session = None
     ams_script = None
-    if MODE == "spawn_extend":
-        # Keep these references alive for the whole trace: dropping them would
-        # detach/unload the system_server hook before the target app starts.
-        ams_session, ams_script = attach_ams_timeout_hook(dev, t0)
-        # Uses the SAME frida device/connection (no frida-server restart /
-        # device reconnect) so attach-to-app keeps working like baseline spawn.
+    # spawn_extend behaves like plain spawn (no attach_ams_timeout_hook call).
 
     detached = {"flag": False}
     stop = {"flag": False}

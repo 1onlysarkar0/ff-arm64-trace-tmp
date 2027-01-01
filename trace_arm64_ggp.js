@@ -13,12 +13,10 @@ const CFG = {
   IL2CPP_FBFCOJBFBFP: 0x40ccf3c,      // Tag108 wrapper
   IL2CPP_SYM86_DISP: 0x40cac14,       // sym86 dispatcher -> slot base+0xae30e98
   IL2CPP_SYM87_DISP: 0x40c9ecc,       // sym87 dispatcher -> slot base+0xae30ea0
-  IL2CPP_RELEASE_69: 0x40c9554,       // release opcode 0x69
   IL2CPP_ISPATCHED: 0x8de1088,        // IsPatched(id) -> bool
   IL2CPP_GETPATCH: 0x8de113c,         // GetPatch(id) -> patch ptr
   IL2CPP_PATCHED_TAIL_94: 0x89914ac,  // patched tag94 tail
   IL2CPP_PATCHED_TAIL_108: 0x8992710, // patched tag108 tail
-  IL2CPP_RESOLVER: 0xa1a9918,         // lazy resolver used before caching slot
   IL2CPP_SLOT_SYM86: 0xae30e98,
   IL2CPP_SLOT_SYM87: 0xae30ea0,
   // libGGP.so RVAs
@@ -28,8 +26,7 @@ const CFG = {
   GGP_JNI_ONLOAD: 0x4db50,
   SUMMARY_MS: 5000,
   MAX_SYS_RING: 40,
-  PROBE_MS: 3000,
-  MAX_MMAP_LOG: 40,
+  PROBE_MS: 2000,
   BACKTRACE_FRAMES: 12,
 };
 
@@ -37,8 +34,6 @@ const MAGIC94 = [0x2a, 0xab, 0x07, 0x4f];
 const MAGIC_GGRE = [0x47, 0x47, 0x52, 0x45];
 const MAGIC_GGRE_TAIL = [0x01, 0x01, 0x01, 0x00];
 const MAGIC_KQSH_ASCII = "KqsH";
-
-const PROT_EXEC = 0x4;
 
 const state = {
   arch: Process.arch,
@@ -50,13 +45,11 @@ const state = {
   hookedIl2cpp: false,
   hookedGgp: false,
   hookedDlopen: false,
-  hookedSystem: false,
-  hookedMmap: false,
   modulesSeen: {},
   counts: {
-    tag94: 0, tag108: 0, sym86: 0, sym87: 0, release69: 0,
+    tag94: 0, tag108: 0, sym86: 0, sym87: 0,
     isPatched: 0, getPatch: 0, patchedTail94: 0, patchedTail108: 0,
-    resolver: 0, dlopenTarget: 0, mmapExec: 0,
+    dlopenTarget: 0,
   },
   sym86Ops: {},
   sym87Ops: {},
@@ -65,7 +58,6 @@ const state = {
   magicHits: [],
   execRangesSeen: {},
   sysRing: [],
-  mmapLogCount: 0,
   tag94Hit: false,
   tag108Hit: false,
 };
@@ -372,88 +364,6 @@ function hookDlopen() {
   } catch (e) {}
 }
 
-/* ---------------- mmap/mmap64 PROT_EXEC hooks ---------------- */
-function hookMmap() {
-  if (state.hookedMmap) return;
-  try {
-    const libc = Process.findModuleByName("libc.so");
-    if (!libc) return;
-    const names = ["mmap", "mmap64"];
-    let n = 0;
-    for (let i = 0; i < names.length; i++) {
-      const s = names[i];
-      let a = null;
-      try { a = libc.findExportByName(s); } catch (e) {}
-      if (!a) continue;
-      n++;
-      try {
-        Interceptor.attach(a, {
-          onEnter: function (args) {
-            try {
-              this.len = args[1];
-              this.prot = args[3];
-              this.fd = args[4];
-            } catch (e) {}
-          },
-          onLeave: function (rv) {
-            try {
-              if (!this.prot) return;
-              const prot = this.prot.toInt32() >>> 0;
-              if ((prot & PROT_EXEC) === 0) return;
-              const len = this.len ? (this.len.toInt32() >>> 0) : 0;
-              const m = Process.findModuleByAddress(rv);
-              let fname = "anon";
-              try {
-                const f = this.fd ? (this.fd.toInt32() >>> 0) : -1;
-                fname = f < 0 ? "anon" : "fd=" + f;
-              } catch (e) {}
-              if (state.mmapLogCount >= CFG.MAX_MMAP_LOG) return;
-              state.mmapLogCount++;
-              state.counts.mmapExec++;
-              log("TRACE|MMAP_EXEC|" + s + "|addr=" + rv + " len=0x" + len.toString(16) + " prot=" + prot + " file=" + fname + " mod=" + modTag(rv));
-            } catch (e) {}
-          }
-        });
-      } catch (e) {
-        log("TRACE|ERR|mmap_hook|" + s + " " + String(e));
-      }
-    }
-    state.hookedMmap = (n > 0);
-    log("TRACE|HOOKS|mmap_exec=" + n);
-  } catch (e) {}
-}
-
-/* ---------------- system syscall ring ---------------- */
-function hookSystem() {
-  if (state.hookedSystem) return;
-  try {
-    const libc = Process.findModuleByName("libc.so");
-    if (!libc) return;
-    const names = ["openat", "__system_property_get"];
-    let n = 0;
-    for (let i = 0; i < names.length; i++) {
-      const s = names[i];
-      let a = null;
-      try { a = libc.findExportByName(s); } catch (e) {}
-      if (!a) continue;
-      n++;
-      try {
-        Interceptor.attach(a, {
-          onEnter: function (args) {
-            try {
-              let p = "";
-              if (s === "openat") p = args[1] && !args[1].isNull() ? args[1].readCString() : "";
-              else p = args[0] && !args[0].isNull() ? args[0].readCString() : "";
-              sysRingPush(s + " " + (p || "").slice(0, 100));
-            } catch (e) {}
-          }
-        });
-      } catch (e) {}
-    }
-    if (n > 0) state.hookedSystem = true;
-  } catch (e) {}
-}
-
 /* ---------------- libil2cpp hooks ---------------- */
 function installIl2cppHooks(base) {
   if (state.hookedIl2cpp) return;
@@ -529,14 +439,7 @@ function installIl2cppHooks(base) {
     } catch (e) {}
   });
 
-  // lazy resolver: log returned target pointer (module+RVA)
-  attach(CFG.IL2CPP_RESOLVER, "Resolver", function (args) {
-    state.counts.resolver++;
-  }, function (rv) {
-    try {
-      log("TRACE|RESOLVER_RET|target=" + rv + " mod=" + modTag(rv));
-    } catch (e) {}
-  });
+  // lazy resolver removed (direct branch thunk only, unstable).
 
   function compactBacktrace(ctx) {
     try {
@@ -641,17 +544,7 @@ function installIl2cppHooks(base) {
     } catch (e) {}
   });
 
-  // release opcode 0x69 dispatcher
-  attach(CFG.IL2CPP_RELEASE_69, "Release69", function (args) {
-    this.seq = ++state.seq;
-    state.counts.release69++;
-    log("TRACE|ENTER|RELEASE_69|seq=" + this.seq + " w0=0x" + a32(args, 0).toString(16) +
-      " x5=" + args[5] + " x6=" + args[6]);
-  }, function (rv) {
-    try {
-      log("TRACE|LEAVE|RELEASE_69|seq=" + this.seq + " ret=" + rv);
-    } catch (e) {}
-  });
+  // release opcode 0x69 dispatcher removed (bytes decode as garbage).
 
   log("TRACE|HOOKS|il2cpp=installed base=" + base);
 }
@@ -711,10 +604,9 @@ function emitSummary() {
     }
     log("SUMMARY|tick|tag94=" + state.counts.tag94 + " tag108=" + state.counts.tag108 +
       " sym86=" + state.counts.sym86 + " sym87=" + state.counts.sym87 +
-      " rel69=" + state.counts.release69 + " isPatched=" + state.counts.isPatched +
+      " isPatched=" + state.counts.isPatched +
       " getPatch=" + state.counts.getPatch + " tail94=" + state.counts.patchedTail94 +
-      " tail108=" + state.counts.patchedTail108 + " resolver=" + state.counts.resolver +
-      " dlopenTarget=" + state.counts.dlopenTarget + " mmapExec=" + state.counts.mmapExec +
+      " tail108=" + state.counts.patchedTail108 + " dlopenTarget=" + state.counts.dlopenTarget +
       " magicHits=" + state.magicHits.length +
       " il2cpp=" + (state.il2cppBase ? state.il2cppBase : "null") +
       " ggp=" + (state.ggpBase ? state.ggpBase : "null") +
@@ -739,8 +631,6 @@ log("TRACE|CONFIG|il2cpp_w94=0x" + CFG.IL2CPP_KALBAKOLACF.toString(16) +
   " isPatched=0x" + CFG.IL2CPP_ISPATCHED.toString(16));
 
 hookDlopen();
-hookMmap();
-hookSystem();
 probeModules();
 snapshotExecMaps("init");
 
@@ -748,7 +638,6 @@ setInterval(function () {
   try {
     probeModules();
     if (!state.hookedDlopen) hookDlopen();
-    if (!state.hookedMmap) hookMmap();
   } catch (e) {}
 }, CFG.PROBE_MS);
 
