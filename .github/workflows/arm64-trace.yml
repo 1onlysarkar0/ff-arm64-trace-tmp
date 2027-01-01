@@ -9,7 +9,7 @@ permissions:
 jobs:
   trace:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       TARGET_PKG: com.dts.freefiremax
       RAW_LOG: /tmp/frida_raw.log
@@ -153,7 +153,7 @@ jobs:
           EMU_PID=$!
           echo "$EMU_PID" > /tmp/emu.pid
           BOOTED=0
-          END=$((SECONDS + 720))
+          END=$((SECONDS + 1200))
           while [ $SECONDS -lt $END ]; do
             if ! kill -0 "$EMU_PID" 2>/dev/null; then
               echo "META|emulator_died"
