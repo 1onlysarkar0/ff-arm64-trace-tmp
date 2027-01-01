@@ -195,6 +195,12 @@ jobs:
           ID=$(adb shell id 2>/dev/null | tr -d '\r' || true)
           echo "META|adb_id=$ID"
           echo "$ID" | grep -q "uid=0" || { echo "META|root_failed"; exit 1; }
+          adb shell settings put global hide_error_dialogs 1 || true
+          adb shell settings put global window_animation_scale 0 || true
+          adb shell settings put global transition_animation_scale 0 || true
+          adb shell settings put global animator_duration_scale 0 || true
+          adb shell settings put secure show_first_crash_dialog 0 || true
+          echo "META|hide_error_dialogs=$(adb shell settings get global hide_error_dialogs 2>/dev/null | tr -d '\r' || true)"
 
       - name: Download APKs from private release
         shell: bash
@@ -261,9 +267,18 @@ jobs:
         run: |
           set +x
           echo "META|prelaunch_begin"
+          adb shell settings put global hide_error_dialogs 1 || true
+          adb shell settings put global window_animation_scale 0 || true
+          adb shell settings put global transition_animation_scale 0 || true
+          adb shell settings put global animator_duration_scale 0 || true
+          adb shell settings put secure show_first_crash_dialog 0 || true
+          COMPONENT=$(adb shell cmd package resolve-activity --brief "$TARGET_PKG" 2>/dev/null | tr -d '\r' | tail -1 || true)
+          if [ -z "$COMPONENT" ] || echo "$COMPONENT" | grep -qi 'No activity'; then COMPONENT="$TARGET_PKG/com.dts.freefireth.FFMainActivity"; fi
+          echo "$COMPONENT" > /tmp/component.txt
+          echo "META|component=$COMPONENT"
           adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
           adb logcat -c >/dev/null 2>&1 || true
-          adb shell monkey -p "$TARGET_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+          adb shell am start -W -n "$COMPONENT" >/dev/null 2>&1 || adb shell monkey -p "$TARGET_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
           sleep 45
           APID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | head -1 || true)
           AFOCUS=$(adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr '\n' ' ' | cut -c1-200 || true)
@@ -450,7 +465,7 @@ jobs:
             sleep 2
           done
           if [ "$ready" = "1" ]; then
-            nohup env ADB=adb RAW_LOG="$RAW_LOG" UI_W=540 UI_H=960 CAP_SECS=900 python3 ui_loop.py > /tmp/ui.log 2>&1 &
+            nohup env ADB=adb RAW_LOG="$RAW_LOG" UI_W=540 UI_H=960 CAP_SECS=900 POLL=1.0 TARGET_COMPONENT="$(cat /tmp/component.txt 2>/dev/null || true)" python3 ui_loop.py > /tmp/ui.log 2>&1 &
             echo $! > /tmp/ui.pid
             echo "META|ui_loop_started pid=$(cat /tmp/ui.pid)"
           fi
@@ -494,10 +509,12 @@ jobs:
           UI_W: "540"
           UI_H: "960"
           CAP_SECS: "900"
+          POLL: "1.0"
         run: |
           set +x
           export ADB=adb
           export RAW_LOG
+          export TARGET_COMPONENT="$(cat /tmp/component.txt 2>/dev/null || true)"
           if [ -f /tmp/ui.pid ]; then
             UIPID=$(cat /tmp/ui.pid 2>/dev/null || true)
             if [ -n "$UIPID" ] && kill -0 "$UIPID" 2>/dev/null; then

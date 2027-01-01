@@ -20,6 +20,7 @@ CAP_SECS = float(os.environ.get("CAP_SECS", "900"))
 POLL = float(os.environ.get("POLL", "2.0"))
 W, H = int(os.environ.get("UI_W", "540")), int(os.environ.get("UI_H", "960"))
 PKG = os.environ.get("TARGET_PKG", "com.dts.freefiremax")
+COMPONENT = os.environ.get("TARGET_COMPONENT", "").strip()
 
 # (priority, group, [regex/substring keywords])
 KEYWORD_GROUPS = [
@@ -80,21 +81,38 @@ def focused():
     global W, H
     rc, out, _ = adb(["shell", "dumpsys", "window"], timeout=18)
     if rc != 0:
-        return "-"
+        return "-", "-"
     m = re.search(r"\bcur=(\d+)x(\d+)", out)
     if m:
         w, h = int(m.group(1)), int(m.group(2))
         if 100 <= w <= 4000 and 100 <= h <= 4000:
             W, H = w, h
-    lines = []
+    current = "-"
+    focused_app = "-"
     for ln in out.splitlines():
-        if "mCurrentFocus" in ln or "mFocusedApp" in ln:
-            s = ln.strip()
-            if s not in lines:
-                lines.append(s)
-        if len(lines) >= 2:
+        if "mCurrentFocus" in ln:
+            current = ln.strip()
+        elif "mFocusedApp" in ln:
+            focused_app = ln.strip()
+        if current != "-" and focused_app != "-":
             break
-    return " ; ".join(lines)[:220] if lines else "-"
+    return current, focused_app
+
+
+def focus_state():
+    """Parse focus strings into simple booleans for the main loop."""
+    current, focused_app = focused()
+    cur = current.lower()
+    foc = focused_app.lower()
+    pkg = PKG.lower()
+    app_foreground = pkg in cur
+    dialog_overlay = any(k in cur for k in (
+        "not responding", "isn't responding", "has stopped", "keeps stopping",
+        "permissioncontroller", "grantpermissions"))
+    # If the focused app is the target but another window (ANR/permission dialog)
+    # holds mCurrentFocus, treat it as a dialog overlay on top of the app.
+    app_dialog = (pkg in foc) and not app_foreground and (dialog_overlay or ("launcher" not in cur))
+    return current, focused_app, app_foreground, app_dialog
 
 
 def app_alive():
@@ -102,11 +120,31 @@ def app_alive():
     return rc == 0 and bool(out.strip())
 
 
+def refocus_app():
+    """Bring the target app to the front without force-stopping it."""
+    if COMPONENT:
+        rc, _, _ = adb(["shell", "am", "start", "-n", COMPONENT], timeout=25)
+    else:
+        rc, _, _ = adb(["shell", "monkey", "-p", PKG, "-c", "android.intent.category.LAUNCHER", "1"], timeout=25)
+    print(f"UI|refocus rc={rc} comp={COMPONENT or PKG}", flush=True)
+    return rc == 0
+
+
+def dismiss_dialog():
+    """Best-effort dismissal of an ANR/permission dialog overlay."""
+    xml = dump_ui()
+    ok, _ = parse_and_tap(xml) if xml else (False, "no-xml")
+    if not ok:
+        adb(["shell", "input", "keyevent", "4"], timeout=10)
+        adb(["shell", "input", "keyevent", "66"], timeout=10)
+    return ok
+
+
 def dump_ui():
-    rc, _, _ = adb(["shell", "uiautomator", "dump", "/sdcard/ui.xml"], timeout=22)
+    rc, _, _ = adb(["shell", "uiautomator", "dump", "/sdcard/ui.xml"], timeout=12)
     if rc != 0:
         return ""
-    rc, out, _ = adb(["exec-out", "cat", "/sdcard/ui.xml"], timeout=18)
+    rc, out, _ = adb(["exec-out", "cat", "/sdcard/ui.xml"], timeout=10)
     if rc != 0 or not out.strip():
         return ""
     return out
@@ -214,12 +252,8 @@ def main():
     last = ""
     last_focus = ""
     gone_checks = 0
-    last_dump = 0
-    dump_interval = 4
     print(f"UI|init screen={W}x{H} cap={CAP_SECS}", flush=True)
 
-    # Wait for the app to launch for up to 180s without exiting. Once seen,
-    # exit after 2 missing checks as before.
     app_seen = False
     launch_deadline = time.time() + 180.0
 
@@ -230,16 +264,20 @@ def main():
             print("UI|stop both-wrapper-hits", flush=True)
             return 0
 
-        # focused() is cheap-ish and updates W/H from window cur=WxH; call
-        # it every 4 loops to keep heavy calls bounded.
-        if loop_i == 0 or loop_i % 4 == 0:
-            foc = focused()
-            if foc != last_focus:
-                print("UI|focus " + foc, flush=True)
-                last_focus = foc
-        else:
-            foc = last_focus
-        anr = ("not responding" in foc.lower()) or ("application not responding" in foc.lower())
+        current, foc_app, app_foreground, app_dialog = focus_state()
+
+        # Focus lines only when they change.
+        foc_line = current + " ; " + foc_app
+        if foc_line != last_focus:
+            print("UI|focus " + foc_line, flush=True)
+            last_focus = foc_line
+
+        if app_dialog:
+            dismiss_dialog()
+            print("UI|dialog", flush=True)
+            time.sleep(POLL)
+            loop_i += 1
+            continue
 
         alive = app_alive()
         if alive:
@@ -261,17 +299,22 @@ def main():
             loop_i += 1
             continue
 
+        # App is alive. Ensure it is foreground; refocus (never force-stop) if not.
+        if not app_foreground:
+            refocus_app()
+            time.sleep(POLL)
+            loop_i += 1
+            continue
+
+        # App foreground: check stop condition and tap.
         ok = False
         detail = ""
-        if anr or (loop_i - last_dump) >= dump_interval:
+        if loop_i % 12 == 0:
             xml = dump_ui()
-            last_dump = loop_i
             if xml:
                 ok, detail = parse_and_tap(xml)
-                dump_interval = 3 if ok else 5
             else:
                 detail = "dump-fail"
-                dump_interval = 5
 
         if not ok:
             ok, detail = fallback_tap(idx)
