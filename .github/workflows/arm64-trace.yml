@@ -13,7 +13,7 @@ jobs:
     env:
       TARGET_PKG: com.dts.freefiremax
       RAW_LOG: /tmp/frida_raw.log
-      FRIDA_RUN_MODE: spawn
+      FRIDA_RUN_MODE: attach_existing
     steps:
       - name: Print arch / hardware
         shell: bash
@@ -204,6 +204,8 @@ jobs:
           adb shell settings put global transition_animation_scale 0 || true
           adb shell settings put global animator_duration_scale 0 || true
           adb shell settings put secure show_first_crash_dialog 0 || true
+          adb shell settings put global device_provisioned 1 || true
+          adb shell settings put secure user_setup_complete 1 || true
           echo "META|hide_error_dialogs=$(adb shell settings get global hide_error_dialogs 2>/dev/null | tr -d '\r' || true)"
 
       - name: Download APKs from private release
@@ -316,13 +318,19 @@ jobs:
           adb shell input keyevent 82 >/dev/null 2>&1 || true
           F=$(focus_line)
           echo "META|focus_initial=$F"
-          if echo "$F" | grep -qiE 'Not Responding|has stopped|Application Error'; then
+          if echo "$F" | grep -qiE 'Not Responding|has stopped|Application Error|FallbackHome'; then
             echo "META|focus_anr_initial=1"
             SUI=$(adb shell pidof com.android.systemui 2>/dev/null | tr -d '\r' || true)
             echo "META|systemui_pid=$SUI"
+            adb shell am force-stop com.android.settings >/dev/null 2>&1 || true
             if [ -n "$SUI" ]; then adb shell kill -9 $SUI >/dev/null 2>&1 || true; fi
-            sleep 12
+            adb shell am force-stop com.android.systemui >/dev/null 2>&1 || true
+            sleep 18
+            adb shell settings put global device_provisioned 1 >/dev/null 2>&1 || true
+            adb shell settings put secure user_setup_complete 1 >/dev/null 2>&1 || true
             adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
+            adb shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+            sleep 4
             adb shell input keyevent 82 >/dev/null 2>&1 || true
             sleep 3
           fi
