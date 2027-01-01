@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   trace:
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 90
     env:
       TARGET_PKG: com.dts.freefiremax
@@ -206,7 +206,19 @@ jobs:
           adb shell settings put secure show_first_crash_dialog 0 || true
           adb shell settings put global device_provisioned 1 || true
           adb shell settings put secure user_setup_complete 1 || true
+          adb shell settings put global captive_portal_mode 0 || true
           echo "META|hide_error_dialogs=$(adb shell settings get global hide_error_dialogs 2>/dev/null | tr -d '\r' || true)"
+          FRAMEWORK_READY=0
+          WAIT_I=0
+          for i in $(seq 1 72); do
+            WAIT_I=$i
+            BC=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            PMOK=$(adb shell pm path android 2>/dev/null | tr -d '\r' || true)
+            if [ "$BC" = "1" ] && echo "$PMOK" | grep -q '^package:'; then FRAMEWORK_READY=1; break; fi
+            sleep 5
+          done
+          echo "META|framework_ready=$FRAMEWORK_READY wait_i=$WAIT_I"
+          sleep 20
 
       - name: Download APKs from private release
         shell: bash
@@ -228,11 +240,22 @@ jobs:
         shell: bash
         run: |
           set +x
-          adb install-multiple -r -t apks/base.apk apks/split_config.arm64_v8a.apk apks/split_asset_pack_install_time.apk > /tmp/install.log 2>&1 || true
-          tail -4 /tmp/install.log || true
+          INSTALL_OK=0
+          for ATTEMPT in 1 2 3; do
+            echo "META|install_attempt=$ATTEMPT"
+            adb wait-for-device >/dev/null 2>&1 || true
+            adb install-multiple -r -t --no-streaming apks/base.apk apks/split_config.arm64_v8a.apk apks/split_asset_pack_install_time.apk > /tmp/install.log 2>&1
+            IRC=$?
+            tail -8 /tmp/install.log || true
+            PM=$(adb shell pm path com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)
+            if [ "$IRC" = "0" ] && [ -n "$PM" ]; then INSTALL_OK=1; break; fi
+            echo "META|install_retry=$ATTEMPT rc=$IRC pm_empty=$([ -z "$PM" ] && echo 1 || echo 0)"
+            adb shell pm path android >/dev/null 2>&1 || true
+            sleep 25
+          done
           PM=$(adb shell pm path com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)
-          echo "META|pm_path=$PM"
-          if [ -z "$PM" ]; then
+          echo "META|pm_path=$PM install_ok=$INSTALL_OK"
+          if [ "$INSTALL_OK" != "1" ] || [ -z "$PM" ]; then
             echo "META|install_failed"
             exit 1
           fi
