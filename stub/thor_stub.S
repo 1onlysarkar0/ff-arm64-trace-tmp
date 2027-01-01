@@ -105,18 +105,85 @@ cb3:
     ret
 .size cb3, .-cb3
 
-// Callback 4: libil2cpp redirects mmap() through global_func_ptr[4].
-// Perform a raw arm64 Linux mmap syscall (__NR_mmap = 222) preserving args.
-// Normalize kernel error returns (-errno in [-4095,-1]) to MAP_FAILED (-1).
+// Callback 4: metadata mapping callback. Call the raw mmap syscall first; if
+// the mapping starts with encrypted global-metadata magic 47 f3 59 12, copy it
+// into a private RW anonymous mapping, XOR-decrypt with 0xe8, and return the
+// decrypted mapping. This avoids relying on write permission for a shared
+// file mapping.
 .balign 16
 .type cb4, %function
 cb4:
+    stp x19, x20, [sp, #-32]!
+    str x21, [sp, #16]
+    mov x8, #222                    // __NR_mmap
+    svc #0
+    cmn x0, #0x1000
+    b.cs .Lcb4_fail
+    mov x19, x0                     // source mapping
+    mov x20, x1                     // length
+
+    ldr w9, [x19]
+    movz w10, #0xf347
+    movk w10, #0x1259, lsl #16
+    cmp w9, w10
+    b.ne .Lcb4_return_source
+
+    // Allocate private RW anonymous destination.
+    mov x0, #0
+    mov x1, x20
+    mov w2, #3
+    mov w3, #0x22                   // MAP_PRIVATE|MAP_ANONYMOUS
+    mov x4, #-1
+    mov x5, #0
     mov x8, #222
     svc #0
     cmn x0, #0x1000
-    b.lo .Lcb4_ok
+    b.cs .Lcb4_return_source
+    mov x21, x0
+
+    // Copy encrypted source -> destination.
+    mov x11, x19
+    mov x12, x21
+    add x13, x19, x20
+.Lcb4_copy:
+    ldr x14, [x11], #8
+    str x14, [x12], #8
+    cmp x11, x13
+    b.lo .Lcb4_copy
+
+    // XOR destination in place.
+    mov x11, x21
+    add x12, x21, x20
+    movz x13, #0xe8e8
+    movk x13, #0xe8e8, lsl #16
+    movk x13, #0xe8e8, lsl #32
+    movk x13, #0xe8e8, lsl #48
+.Lcb4_xor:
+    ldr x14, [x11]
+    eor x14, x14, x13
+    str x14, [x11], #8
+    cmp x11, x12
+    b.lo .Lcb4_xor
+
+    // Release the encrypted source mapping; destination is returned.
+    mov x0, x19
+    mov x1, x20
+    mov x8, #215                    // __NR_munmap
+    svc #0
+    mov x0, x21
+    ldr x21, [sp, #16]
+    ldp x19, x20, [sp], #32
+    ret
+
+.Lcb4_return_source:
+    mov x0, x19
+    ldr x21, [sp, #16]
+    ldp x19, x20, [sp], #32
+    ret
+.Lcb4_fail:
     mov x0, #-1
-.Lcb4_ok:
+    ldr x21, [sp, #16]
+    ldp x19, x20, [sp], #32
     ret
 .size cb4, .-cb4
 

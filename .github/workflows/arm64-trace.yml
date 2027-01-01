@@ -13,7 +13,7 @@ jobs:
     env:
       TARGET_PKG: com.dts.freefiremax
       RAW_LOG: /tmp/frida_raw.log
-      FRIDA_RUN_MODE: attach_existing
+      FRIDA_RUN_MODE: spawn
     steps:
       - name: Print arch / hardware
         shell: bash
@@ -245,7 +245,7 @@ jobs:
           set +x
           THOR_MODE=stub
           THOR_SRC=/tmp/libthor_utils.stub.so
-          if [ -s apks/libthor_utils.orig.so ]; then
+          if [ "${THOR_USE_ORIGINAL:-0}" = "1" ] && [ -s apks/libthor_utils.orig.so ]; then
             cp apks/libthor_utils.orig.so /tmp/libthor_utils.orig.so
             THOR_MODE=original
             THOR_SRC=/tmp/libthor_utils.orig.so
