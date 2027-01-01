@@ -67,11 +67,16 @@ cb3:
     mov x8, #226                // __NR_mprotect
     svc #0
 
-    mov x11, #0                 // page index mod 6
+    mov x11, #0                 // block index mod 6
+    mov x16, #1                 // first block is plaintext in this binary
 .Lcb3_loop:
     cbz x10, .Lcb3_restore
     cbnz x11, .Lcb3_next
+    cbz x16, .Lcb3_decrypt
+    mov x16, #0
+    b .Lcb3_next
 
+.Lcb3_decrypt:
     mov x12, x9
     add x13, x9, #0x1000
     movz x14, #0xe8e8
