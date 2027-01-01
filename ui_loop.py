@@ -93,10 +93,17 @@ def focus_state():
     cur = current.lower()
     foc = focused_app.lower()
     pkg = PKG.lower()
-    app_foreground = pkg in cur
     is_anr = ("not responding" in cur) or ("isn't responding" in cur)
-    dialog_overlay = is_anr or any(k in cur for k in (
-        "has stopped", "keeps stopping", "permissioncontroller", "grantpermissions"))
+    blocking_overlay = is_anr or any(k in cur for k in (
+        "has stopped", "keeps stopping", "permissioncontroller", "grantpermissions",
+        "com.android.packageinstaller", "android.app.alertactivity"))
+    # Transient system decorations can become mCurrentFocus while the game remains
+    # the focused app. They must not trigger repeated am-start/refocus loops.
+    harmless_overlay = any(k in cur for k in (
+        "immersivemodeconfirmation", "screenshot", "toast", "inputmethod",
+        "navigationbar", "statusbar", "dockedstackdivider"))
+    app_foreground = (pkg in cur) or ((pkg in foc) and not blocking_overlay)
+    dialog_overlay = blocking_overlay
     app_dialog = (not app_foreground) and dialog_overlay and (
         (pkg in foc) or ("launcher" not in cur))
     return current, focused_app, app_foreground, app_dialog, is_anr

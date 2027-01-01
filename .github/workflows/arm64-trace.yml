@@ -9,7 +9,7 @@ permissions:
 jobs:
   trace:
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       TARGET_PKG: com.dts.freefiremax
       RAW_LOG: /tmp/frida_raw.log
@@ -508,7 +508,7 @@ jobs:
             sleep 2
           done
           if [ "$ready" = "1" ]; then
-            nohup env ADB=adb RAW_LOG="$RAW_LOG" UI_W=540 UI_H=960 CAP_SECS=900 POLL=1.0 TARGET_COMPONENT="$(cat /tmp/component.txt 2>/dev/null || true)" python3 ui_loop.py > /tmp/ui.log 2>&1 &
+            nohup env ADB=adb RAW_LOG="$RAW_LOG" UI_W=540 UI_H=960 CAP_SECS=1200 POLL=1.0 TARGET_COMPONENT="$(cat /tmp/component.txt 2>/dev/null || true)" python3 ui_loop.py > /tmp/ui.log 2>&1 &
             echo $! > /tmp/ui.pid
             echo "META|ui_loop_started pid=$(cat /tmp/ui.pid)"
           fi
@@ -522,6 +522,23 @@ jobs:
           grep -E '^TRACE\|(HOST|START|SYS|HOOKS|IL2CPP|GGP_BASE|MODLOAD|DLOPEN|ERR)|JSERR' "$RAW_LOG" 2>/dev/null | head -40 || true
           if [ "$ready" = "1" ] && [ -n "$APPPID" ]; then
             echo "META|spawn_attempt_ok=1 frida_host_pid=$HPID host_alive=$HALIVE"
+            # Keep this step and the Frida host in the same live process group while
+            # the UI loop drives the app; emit compact liveness evidence every 30s.
+            if [ -n "$UIPID" ]; then
+              for MON in $(seq 1 42); do
+                sleep 30
+                HPID=$(cat /tmp/frida.pid 2>/dev/null || true)
+                UIPID=$(cat /tmp/ui.pid 2>/dev/null || true)
+                HALIVE=0; UALIVE=0
+                if [ -n "$HPID" ] && kill -0 "$HPID" 2>/dev/null; then HALIVE=1; fi
+                if [ -n "$UIPID" ] && kill -0 "$UIPID" 2>/dev/null; then UALIVE=1; fi
+                MPID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | head -1 || true)
+                RSZ=$(wc -c < "$RAW_LOG" 2>/dev/null | tr -d ' ' || echo 0)
+                echo "META|trace_monitor t=$((MON * 30)) host_alive=$HALIVE ui_alive=$UALIVE app_pid=$MPID raw_size=$RSZ"
+                if [ -n "$UIPID" ] && ! kill -0 "$UIPID" 2>/dev/null; then break; fi
+              done
+              echo "META|trace_monitor_done"
+            fi
           else
             echo "META|spawn_attempt_failed ready=$ready host_alive=$HALIVE app_pid=$APPPID"
             kill "$HPID" 2>/dev/null || true
@@ -553,7 +570,7 @@ jobs:
         env:
           UI_W: "540"
           UI_H: "960"
-          CAP_SECS: "900"
+          CAP_SECS: "1200"
           POLL: "1.0"
         run: |
           set +x
@@ -642,6 +659,9 @@ jobs:
             grep -E '^(TRACE|SUMMARY|UI)\|' "$RAW_LOG" 2>/dev/null | head -n 60000
           } > trace_arm64_summary.log
           echo "META|summary_lines=$(wc -l < trace_arm64_summary.log | tr -d ' ')"
+          cp "$RAW_LOG" trace_arm64_raw.log 2>/dev/null || true
+          cp /tmp/ui.log ui_loop.log 2>/dev/null || true
+          echo "META|artifact_raw_bytes=$(wc -c < trace_arm64_raw.log 2>/dev/null | tr -d ' ' || echo 0) ui_bytes=$(wc -c < ui_loop.log 2>/dev/null | tr -d ' ' || echo 0)"
           echo "SUMMARY_BEGIN"
           cat trace_arm64_summary.log
           echo "SUMMARY_END"
@@ -651,7 +671,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: arm64-trace-summary
-          path: trace_arm64_summary.log
+          path: |
+            trace_arm64_summary.log
+            trace_arm64_raw.log
+            ui_loop.log
 
       - name: Cleanup
         if: always()

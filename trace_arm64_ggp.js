@@ -51,8 +51,10 @@ const state = {
   counts: {
     tag94: 0, tag108: 0, sym86: 0, sym87: 0,
     isPatched: 0, getPatch: 0, patchedTail94: 0, patchedTail108: 0,
-    dlopenTarget: 0,
+    dlopenTarget: 0, dlopenAll: 0,
   },
+  heartbeat: 0,
+  probeScheduled: false,
   sym86Ops: {},
   sym87Ops: {},
   isPatchedIds: {},
@@ -322,6 +324,32 @@ function probeModules() {
   } catch (e) {}
 }
 
+// Lightweight lookup used by timers/dlopen callbacks. Unlike enumerateModules(),
+// this avoids walking the complete linker module list while a constructor may
+// still hold the linker lock.
+const KNOWN_MODULE_NAMES = [
+  "libil2cpp.so", "libGGP.so", "libggp.so", "libBifrost.so", "libbifrost.so",
+  "libthor_utils.so", "libmain.so", "libunity.so",
+];
+function probeKnownModules() {
+  for (let i = 0; i < KNOWN_MODULE_NAMES.length; i++) {
+    const name = KNOWN_MODULE_NAMES[i];
+    try {
+      const m = Process.findModuleByName(name);
+      if (m) onInterestingModule(m.name, m);
+    } catch (e) {}
+  }
+}
+
+function scheduleProbeKnown(delayMs) {
+  if (state.probeScheduled) return;
+  state.probeScheduled = true;
+  setTimeout(function () {
+    state.probeScheduled = false;
+    try { probeKnownModules(); } catch (e) {}
+  }, delayMs || 100);
+}
+
 /* ---------------- dlopen hooks ---------------- */
 function hookDlopen() {
   if (state.hookedDlopen) return;
@@ -349,17 +377,28 @@ function hookDlopen() {
       try {
         Interceptor.attach(t.addr, {
           onEnter: function (args) {
-            try { this.p = args[0].readCString() || ""; } catch (e) { this.p = ""; }
+            try {
+              this.p = args[0].readCString() || "";
+              state.counts.dlopenAll++;
+              if (state.counts.dlopenAll <= 160) {
+                const base = this.p.split("/").pop();
+                log("TRACE|DLOPEN_ENTER|n=" + state.counts.dlopenAll + " via=" + t.label + " base=" + base);
+              }
+            } catch (e) { this.p = ""; }
           },
           onLeave: function (rv) {
             try {
               const p = this.p || "";
               const lp = p.toLowerCase();
               if (lp.indexOf("il2cpp") !== -1 || lp.indexOf("ggp") !== -1 || lp.indexOf("bifrost") !== -1 ||
-                  lp.indexOf("thor") !== -1 || lp.indexOf("anti") !== -1) {
-                state.counts.dlopenTarget++;
-                log("TRACE|DLOPEN|" + t.label + "|path=" + p + " ret=" + rv + " mod=" + modTag(rv));
-                setTimeout(probeModules, 150);
+                  lp.indexOf("thor") !== -1 || lp.indexOf("anti") !== -1 || lp.indexOf("unity") !== -1 ||
+                  lp.indexOf("main") !== -1) {
+                if (lp.indexOf("il2cpp") !== -1 || lp.indexOf("ggp") !== -1 || lp.indexOf("bifrost") !== -1 ||
+                    lp.indexOf("thor") !== -1 || lp.indexOf("anti") !== -1) {
+                  state.counts.dlopenTarget++;
+                  log("TRACE|DLOPEN|" + t.label + "|path=" + p + " ret=" + rv + " mod=" + modTag(rv));
+                }
+                scheduleProbeKnown(120);
               }
             } catch (e) {}
           }
@@ -368,7 +407,12 @@ function hookDlopen() {
         log("TRACE|ERR|dlopen_hook|" + t.label + " " + String(e));
       }
     }
-    log("TRACE|HOOKS|dlopen=" + targets.length);
+    const labels = [];
+    for (let i = 0; i < targets.length; i++) {
+      labels.push(targets[i].label + "@" + targets[i].addr);
+      log("TRACE|HOOK|dlopen_target|label=" + targets[i].label + " addr=" + targets[i].addr);
+    }
+    log("TRACE|HOOKS|dlopen=" + targets.length + " targets=" + labels.join(","));
   } catch (e) {}
 }
 
@@ -651,8 +695,10 @@ function emitSummary() {
       " getPatch=" + state.counts.getPatch + " tail94=" + state.counts.patchedTail94 +
       " tail108=" + state.counts.patchedTail108 + " dlopenTarget=" + state.counts.dlopenTarget +
       " magicHits=" + state.magicHits.length +
+      " dlopenAll=" + state.counts.dlopenAll +
       " il2cpp=" + (state.il2cppBase ? state.il2cppBase : "null") +
       " ggp=" + (state.ggpBase ? state.ggpBase : "null") +
+      " thorGfp=" + (state.hookedThorGfp ? 1 : 0) +
       " execRanges=" + Object.keys(state.execRangesSeen).length);
     log("SUMMARY|ops86|" + opStr(state.sym86Ops));
     log("SUMMARY|ops87|" + opStr(state.sym87Ops));
@@ -664,6 +710,20 @@ function emitSummary() {
     const gkeys = Object.keys(state.gfpCalls);
     for (let i = 0; i < gkeys.length; i++) gfp.push("g" + gkeys[i] + ":" + state.gfpCalls[gkeys[i]]);
     log("SUMMARY|gfpCalls|" + gfp.join(","));
+  } catch (e) {}
+}
+
+function emitHeartbeat() {
+  try {
+    state.heartbeat++;
+    log("SUMMARY|heartbeat|n=" + state.heartbeat +
+      " dlopenAll=" + state.counts.dlopenAll +
+      " dlopenTarget=" + state.counts.dlopenTarget +
+      " il2cppHook=" + (state.hookedIl2cpp ? 1 : 0) +
+      " ggpHook=" + (state.hookedGgp ? 1 : 0) +
+      " gfpHook=" + (state.hookedThorGfp ? 1 : 0) +
+      " tag94=" + state.counts.tag94 + " tag108=" + state.counts.tag108 +
+      " sym86=" + state.counts.sym86 + " sym87=" + state.counts.sym87);
   } catch (e) {}
 }
 
@@ -679,19 +739,23 @@ log("TRACE|CONFIG|il2cpp_w94=0x" + CFG.IL2CPP_KALBAKOLACF.toString(16) +
 
 probeModules();
 hookDlopen();
+probeKnownModules();
 snapshotExecMaps("init");
 
+// Heartbeat is deliberately independent of module enumeration. It proves the
+// Frida JS event loop is alive even while the linker lock is held.
+setInterval(emitHeartbeat, 2000);
 setInterval(function () {
   try {
-    probeModules();
     if (!state.hookedDlopen) hookDlopen();
+    probeKnownModules();
   } catch (e) {}
 }, CFG.PROBE_MS);
 
 setInterval(function () {
-  try { snapshotExecMaps("tick"); } catch (e) {}
-}, 15000);
-
-setInterval(function () {
   try { emitSummary(); } catch (e) {}
 }, CFG.SUMMARY_MS);
+
+setInterval(function () {
+  try { snapshotExecMaps("tick"); } catch (e) {}
+}, 30000);
