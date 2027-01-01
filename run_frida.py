@@ -2,11 +2,13 @@
 """Host-side Frida launcher for trace_arm64_ggp.js.
 
 Modes (FRIDA_MODE env):
-  spawn (default)  spawn app suspended, attach (with retry), resume,
-                   load script. Hook failure is non-fatal.
-  spawn_extend     alias to spawn (no AMS timeout hook is installed).
-  attach           force-stop + launch app via adb monkey, poll pidof,
-                   attach, load script, keep session live (no resume).
+  spawn (default)   spawn app suspended, attach (with retry), resume,
+                    load script. Hook failure is non-fatal.
+  spawn_extend      alias to spawn (no AMS timeout hook is installed).
+  attach            force-stop + launch app via adb monkey, poll pidof,
+                    attach, load script, keep session live (no resume).
+  attach_existing   attach to an already-running app pid (ATTACH_PID env or
+                    adb pidof). No force-stop, no launch, no resume.
 
 Spawn flow minimizes the AMS start-timeout window:
   dev.spawn([PKG]) -> (brief settle) -> dev.attach(pid) [retry] ->
@@ -14,6 +16,9 @@ Spawn flow minimizes the AMS start-timeout window:
   print TRACE|HOST|resuming -> dev.resume(pid) -> print TRACE|HOST|resumed ->
   script.load() -> print TRACE|HOST|script_loaded ->
   print TRACE|HOST|ready.
+
+attach_existing flow: find/verify pid -> dev.attach(pid) -> create_script ->
+  register message -> script.load() -> print TRACE|HOST|ready (no resume).
 
 Handles JS send {type:"stop"} cleanly: detach trace session and exit 0.
 Prints phase timestamps/elapsed to host lines. No secrets handled.
@@ -242,11 +247,25 @@ def main():
     detached = {"flag": False}
     stop = {"flag": False}
 
-    if MODE == "attach":
-        pid = launch_attach(dev)
-        print("TRACE|HOST|attaching pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
+    if MODE in ("attach", "attach_existing"):
+        if MODE == "attach":
+            pid = launch_attach(dev)
+        else:
+            apid = os.environ.get("ATTACH_PID", "").strip()
+            if apid:
+                try:
+                    pid = int(apid)
+                except ValueError:
+                    pid = None
+            else:
+                pid = None
+            if pid is None:
+                pid = find_pid(timeout=10.0)
+            if pid is None:
+                raise RuntimeError("attach_existing_pid_missing")
+        print("TRACE|HOST|attaching pid=" + str(pid) + " mode=" + MODE + " elapsed=%.1f" % (now() - t0), flush=True)
         session = dev.attach(pid)
-        print("TRACE|HOST|attached pid=" + str(pid) + " mode=attach elapsed=%.1f" % (now() - t0), flush=True)
+        print("TRACE|HOST|attached pid=" + str(pid) + " mode=" + MODE + " elapsed=%.1f" % (now() - t0), flush=True)
     else:
         pid, session = spawn_flow(dev, t0)
 
@@ -284,14 +303,14 @@ def main():
     script = session.create_script(source)
     script.on("message", on_message)
     print("TRACE|HOST|loading_script elapsed=%.1f" % (now() - t0), flush=True)
-    if MODE != "attach":
+    if MODE not in ("attach", "attach_existing"):
         print("TRACE|HOST|resuming pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
         dev.resume(pid)
         print("TRACE|HOST|resumed pid=" + str(pid) + " resumed=1 elapsed=%.1f" % (now() - t0), flush=True)
     script.load()
     print("TRACE|HOST|script_loaded pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
-    if MODE == "attach":
-        print("TRACE|HOST|attach_mode_no_resume pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
+    if MODE in ("attach", "attach_existing"):
+        print("TRACE|HOST|attach_mode_no_resume pid=" + str(pid) + " mode=" + MODE + " elapsed=%.1f" % (now() - t0), flush=True)
     print("TRACE|HOST|ready pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
 
     def handle_term(signum, frame):

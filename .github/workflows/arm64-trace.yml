@@ -256,37 +256,31 @@ jobs:
           rm -f /tmp/guest.enc /tmp/guest.tar.gz
           rm -rf /tmp/gstage
 
-      - name: No-Frida baseline launch
+      - name: No-Frida prelaunch app
         shell: bash
         run: |
           set +x
-          echo "META|baseline_begin"
-          # Backup guest prefs + dat to /data/local/tmp/gbak (chmod 600).
-          adb shell "mkdir -p /data/local/tmp/gbak && cp /data/data/com.dts.freefiremax/shared_prefs/garena_prefs.xml /data/local/tmp/gbak/garena_prefs.xml && cp /data/data/com.dts.freefiremax/shared_prefs/guest100067.dat /data/local/tmp/gbak/guest100067.dat && chmod 600 /data/local/tmp/gbak/garena_prefs.xml /data/local/tmp/gbak/guest100067.dat" >/dev/null 2>&1 || true
+          echo "META|prelaunch_begin"
           adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
           adb logcat -c >/dev/null 2>&1 || true
           adb shell monkey -p "$TARGET_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
-          BASE_PID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | head -1 || true)
-          BASE_FOCUS=$(adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr '\n' ' ' | cut -c1-200 || true)
-          sleep 55
-          BASE_ALIVE_PID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | head -1 || true)
-          BASE_ALIVE_FOCUS=$(adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr '\n' ' ' | cut -c1-200 || true)
-          echo "META|baseline_pid=$BASE_PID focus=$BASE_FOCUS alive_pid=$BASE_ALIVE_PID alive_focus=$BASE_ALIVE_FOCUS"
-          echo "META|baseline_crash_logs:"
+          sleep 45
+          APID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | head -1 || true)
+          AFOCUS=$(adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr '\n' ' ' | cut -c1-200 || true)
+          echo "META|prelaunch_pid=$APID focus=$AFOCUS alive_pid=$APID alive_focus=$AFOCUS"
+          echo "META|prelaunch_crash_logs:"
           adb logcat -d -t 3000 2>/dev/null | grep -E ' (CRASH|DEBUG|libc|libl64|libc64|tombstoned|crash_dump|AndroidRuntime|Unity) *:' | tail -80 | tr -d '\r' | cut -c1-260 || true
-          echo "META|baseline_crash_buffer:"
+          echo "META|prelaunch_crash_buffer:"
           adb logcat -d -b crash -t 80 2>/dev/null | tr -d '\r' | cut -c1-260 || true
-          echo "META|baseline_tombstones:"
+          echo "META|prelaunch_tombstones:"
           adb shell "ls -l /data/tombstones 2>/dev/null | tail -5" 2>/dev/null | tr -d '\r' || true
           TS_LATEST=$(adb shell "ls -t /data/tombstones 2>/dev/null | head -1" | tr -d '\r' || true)
           if [ -n "$TS_LATEST" ]; then
             adb shell "cat /data/tombstones/$TS_LATEST 2>/dev/null" | grep -E 'signal|Abort message|backtrace|#[0-9]+ pc|pid:|tid:|Cause:' | head -30 | tr -d '\r' | cut -c1-200 || true
           fi
-          # Restore backup files with original APP_UID ownership/chmod660/restorecon.
-          adb shell "cp /data/local/tmp/gbak/garena_prefs.xml /data/data/com.dts.freefiremax/shared_prefs/garena_prefs.xml && cp /data/local/tmp/gbak/guest100067.dat /data/data/com.dts.freefiremax/shared_prefs/guest100067.dat && chown -R ${APP_UID}:${APP_UID} /data/data/com.dts.freefiremax/shared_prefs && chmod 660 /data/data/com.dts.freefiremax/shared_prefs/garena_prefs.xml /data/data/com.dts.freefiremax/shared_prefs/guest100067.dat && (restorecon -RF /data/data/com.dts.freefiremax/shared_prefs || true) && rm -rf /data/local/tmp/gbak" >/dev/null 2>&1 || true
-          adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
-          echo "META|baseline_end"
-          # Never fail the workflow just because baseline died.
+          echo "$APID" > /tmp/prelaunch.pid
+          echo "META|prelaunch_end"
+          # Never fail the workflow just because prelaunch died.
 
       - name: Frida server
         shell: bash
@@ -319,14 +313,14 @@ jobs:
           fi
           ls -l /tmp/frida-server
           chmod 755 /tmp/frida-server
-          adb push /tmp/frida-server /data/local/tmp/frida-server >/dev/null
-          adb shell chmod 755 /data/local/tmp/frida-server
-          FSV=$(adb shell /data/local/tmp/frida-server --version 2>&1 | tr -d '\r' | head -1 || true)
+          adb push /tmp/frida-server /data/local/tmp/fsrv >/dev/null
+          adb shell chmod 755 /data/local/tmp/fsrv
+          FSV=$(adb shell /data/local/tmp/fsrv --version 2>&1 | tr -d '\r' | head -1 || true)
           echo "META|frida_server_version=$FSV expected=$FV"
-          adb shell "nohup /data/local/tmp/frida-server >/data/local/tmp/fs.log 2>&1 </dev/null &" >/dev/null 2>&1 || true
+          adb shell "nohup /data/local/tmp/fsrv >/data/local/tmp/fs.log 2>&1 </dev/null &" >/dev/null 2>&1 || true
           PS=""
           for i in $(seq 1 20); do
-            PS=$(adb shell "ps -A 2>/dev/null | grep frida-server" 2>/dev/null | tr -d '\r' | head -1 || true)
+            PS=$(adb shell "ps -A 2>/dev/null | grep fsrv" 2>/dev/null | tr -d '\r' | head -1 || true)
             if [ -n "$PS" ]; then break; fi
             sleep 1
           done
@@ -352,7 +346,7 @@ jobs:
               sys.exit(1)
           PY
           echo "META|frida_api_ok=1"
-          echo "META|selinux=$(adb shell getenforce 2>/dev/null | tr -d '\r') frida_ctx=$(adb shell "ps -AZ 2>/dev/null | grep frida-server" | tr -d '\r' | head -1 | cut -c1-160)"
+          echo "META|selinux=$(adb shell getenforce 2>/dev/null | tr -d '\r') frida_ctx=$(adb shell "ps -AZ 2>/dev/null | grep fsrv" | tr -d '\r' | head -1 | cut -c1-160)"
           /tmp/fvenv/bin/python - <<'PY'
           import signal, time, traceback
           import frida
@@ -385,11 +379,11 @@ jobs:
           finally:
               signal.alarm(0)
           PY
-          PS2=$(adb shell "ps -A 2>/dev/null | grep frida-server" 2>/dev/null | tr -d '\r' | head -1 || true)
+          PS2=$(adb shell "ps -A 2>/dev/null | grep fsrv" 2>/dev/null | tr -d '\r' | head -1 || true)
           echo "META|frida_server_ps_after_smoke=$PS2"
           if [ -z "$PS2" ]; then
             echo "META|frida_server_restarting"
-            adb shell "nohup /data/local/tmp/frida-server >/data/local/tmp/fs.log 2>&1 </dev/null &" >/dev/null 2>&1 || true
+            adb shell "nohup /data/local/tmp/fsrv >/data/local/tmp/fs.log 2>&1 </dev/null &" >/dev/null 2>&1 || true
             sleep 3
           fi
 
@@ -399,122 +393,100 @@ jobs:
           set +x
           set +e
           export FRIDA_SCRIPT=trace_arm64_ggp.js
-          export FRIDA_MODE=spawn
+          export FRIDA_MODE=attach_existing
           echo "META|cpu_cores=$(adb shell nproc 2>/dev/null | tr -d '\r' || true) load=$(adb shell cat /proc/loadavg 2>/dev/null | tr -d '\r' | cut -c1-80 || true)"
           restart_frida() {
-            adb shell "pkill frida-server" >/dev/null 2>&1 || true
+            adb shell "pkill fsrv" >/dev/null 2>&1 || true
             adb shell "pkill frida-helper" >/dev/null 2>&1 || true
             sleep 1
-            adb shell "nohup /data/local/tmp/frida-server >/data/local/tmp/fs.log 2>&1 </dev/null &" >/dev/null 2>&1 || true
+            adb shell "nohup /data/local/tmp/fsrv >/data/local/tmp/fs.log 2>&1 </dev/null &" >/dev/null 2>&1 || true
             local ps=""
             for i in $(seq 1 20); do
-              ps=$(adb shell "ps -A 2>/dev/null | grep frida-server" 2>/dev/null | tr -d '\r' | head -1 || true)
+              ps=$(adb shell "ps -A 2>/dev/null | grep fsrv" 2>/dev/null | tr -d '\r' | head -1 || true)
               if [ -n "$ps" ]; then break; fi
               sleep 1
             done
             echo "META|frida_server_restarted=$ps"
           }
-          run_attempt() {
-            local mode="$1" log="$2"
-            local t0=$SECONDS
-            nohup env FRIDA_MODE="$mode" /tmp/fvenv/bin/python run_frida.py > "$log" 2>&1 < /dev/null &
-            local fpid=$!
-            echo "$fpid" > /tmp/frida.pid
-            local started=0 ready=0
-            for i in $(seq 1 60); do
-              if grep -qE '^TRACE\|HOST\|ready' "$log" 2>/dev/null; then ready=1; started=1; break; fi
-              if grep -q '^TRACE|START' "$log" 2>/dev/null; then started=1; fi
-              if ! kill -0 "$fpid" 2>/dev/null; then break; fi
-              sleep 2
-            done
-            # Launch UI automation loop concurrently as soon as trace is ready.
-            if [ "$ready" = "1" ]; then
-              nohup env ADB=adb RAW_LOG="$RAW_LOG" UI_W=540 UI_H=960 CAP_SECS=900 python3 ui_loop.py > /tmp/ui.log 2>&1 &
-              echo $! > /tmp/ui.pid
-              echo "META|ui_loop_started pid=$(cat /tmp/ui.pid)"
+          # Determine APID: prefer prelaunch pid, else launch fresh.
+          if [ -f /tmp/prelaunch.pid ]; then
+            CAND_PID=$(cat /tmp/prelaunch.pid 2>/dev/null | tr -d '\r' || true)
+            VERIFY=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | head -1 || true)
+            if [ -n "$CAND_PID" ] && [ -n "$VERIFY" ] && [ "$CAND_PID" = "$VERIFY" ]; then
+              APID="$CAND_PID"
+            else
+              echo "META|prelaunch_pid_stale cand=$CAND_PID verify=$VERIFY relaunching"
+              adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
+              adb logcat -c >/dev/null 2>&1 || true
+              adb shell monkey -p "$TARGET_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+              sleep 30
+              APID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | head -1 || true)
             fi
-            sleep 3
-            local alive=0
-            if kill -0 "$fpid" 2>/dev/null; then alive=1; fi
-            local apppid=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' || true)
-            echo "META|attempt mode=$mode pid=$fpid alive=$alive started=$started ready=$ready app_pid=$apppid elapsed_s=$((SECONDS-t0)) raw_size=$(wc -c < "$log" 2>/dev/null | tr -d ' ' || echo 0)"
-            grep -E '^TRACE\|(HOST|START|SYS|HOOKS|IL2CPP|GGP_BASE|ERR)|JSERR' "$log" 2>/dev/null | head -28 || true
-            if [ "$started" = "1" ] && [ "$ready" = "1" ] && [ "$alive" = "1" ] && [ -n "$apppid" ]; then
-              return 0
-            fi
-            kill "$fpid" 2>/dev/null || true
-            sleep 1
-            kill -9 "$fpid" 2>/dev/null || true
+          else
+            echo "META|prelaunch_pid_missing launching_fresh"
             adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
-            return 1
-          }
-          SUCCESS=0
-          for attempt in 1 2; do
-            PSF=$(adb shell "ps -A 2>/dev/null | grep frida-server" 2>/dev/null | tr -d '\r' | head -1 || true)
-            if [ -z "$PSF" ]; then restart_frida; fi
-            adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
-            sleep 1
-            : > "$RAW_LOG"
             adb logcat -c >/dev/null 2>&1 || true
-            echo "META|spawn_attempt=$attempt begin"
-            MODE="spawn"
-            if run_attempt "$MODE" "$RAW_LOG"; then
-              SUCCESS=1
-              echo "META|spawn_attempt_ok=$attempt mode=$MODE"
+            adb shell monkey -p "$TARGET_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+            sleep 30
+            APID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | head -1 || true)
+          fi
+          echo "$APID" > /tmp/attach.pid
+          echo "META|attach_pid=$APID"
+          PSF=$(adb shell "ps -A 2>/dev/null | grep fsrv" 2>/dev/null | tr -d '\r' | head -1 || true)
+          if [ -z "$PSF" ]; then restart_frida; fi
+          : > "$RAW_LOG"
+          adb logcat -c >/dev/null 2>&1 || true
+          echo "META|attach_attempt begin pid=$APID"
+          nohup env FRIDA_MODE=attach_existing ATTACH_PID="$APID" /tmp/fvenv/bin/python run_frida.py > "$RAW_LOG" 2>&1 < /dev/null &
+          echo $! > /tmp/frida.pid
+          ready=0
+          for i in $(seq 1 60); do
+            if grep -qE '^TRACE\|HOST\|ready' "$RAW_LOG" 2>/dev/null; then ready=1; break; fi
+            FHPID=$(cat /tmp/frida.pid 2>/dev/null || true)
+            if [ -n "$FHPID" ] && ! kill -0 "$FHPID" 2>/dev/null; then
+              echo "META|frida_host_died pid=$FHPID"
               break
             fi
-            echo "META|spawn_attempt_failed=$attempt mode=$MODE"
-            # Kill UI loop pid on attempt failure before retry.
-            if [ -f /tmp/ui.pid ]; then
-              UIPID=$(cat /tmp/ui.pid 2>/dev/null || true)
-              if [ -n "$UIPID" ] && kill -0 "$UIPID" 2>/dev/null; then
-                kill "$UIPID" 2>/dev/null || true
-                sleep 1
-                kill -9 "$UIPID" 2>/dev/null || true
-              fi
-              rm -f /tmp/ui.pid
-            fi
-            cp "$RAW_LOG" "/tmp/frida_spawn_${attempt}.log" 2>/dev/null || true
-            echo "META|spawn_fail_log_tail:"
-            grep -E '^TRACE\|(HOST|START|SYS|ERR)|JSERR' "$RAW_LOG" 2>/dev/null | tail -16 | cut -c1-220 || true
-            echo "META|logcat_crash_after_spawn:"
-            adb logcat -d -b crash -t 60 2>/dev/null | tr -d '\r' | cut -c1-260 || true
-            echo "META|logcat_main_filtered:"
-            adb logcat -d -t 400 2>/dev/null | grep -E 'ActivityManager|ActivityTaskManager|am_proc_start|am_proc_died|am_kill|Fatal signal|FATAL EXCEPTION|Abort message|lmkd|failed to attach|start timeout|Killing [0-9]+:com\.dts\.freefiremax|Process com\.dts\.freefiremax|Frida|frida' | tail -60 | tr -d '\r' | cut -c1-260 || true
-            echo "META|fs_log_tail:"
-            adb shell tail -20 /data/local/tmp/fs.log 2>/dev/null | tr -d '\r' | cut -c1-240 || true
-            echo "META|ps_frida_app:"
-            adb shell "ps -A | grep -E 'frida|freefire'" 2>/dev/null | tr -d '\r' | head -8 || true
             sleep 2
           done
-          if [ "$SUCCESS" != "1" ]; then
-            echo "META|frida_start_missing:"
-            tail -20 "$RAW_LOG" 2>/dev/null | cut -c1-240 || true
+          if [ "$ready" = "1" ]; then
+            nohup env ADB=adb RAW_LOG="$RAW_LOG" UI_W=540 UI_H=960 CAP_SECS=900 python3 ui_loop.py > /tmp/ui.log 2>&1 &
+            echo $! > /tmp/ui.pid
+            echo "META|ui_loop_started pid=$(cat /tmp/ui.pid)"
+          fi
+          sleep 3
+          HPID=$(cat /tmp/frida.pid 2>/dev/null || true)
+          HALIVE=0
+          if [ -n "$HPID" ] && kill -0 "$HPID" 2>/dev/null; then HALIVE=1; fi
+          UIPID=$(cat /tmp/ui.pid 2>/dev/null || true)
+          APPPID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' || true)
+          echo "META|attempt mode=attach_existing pid=$HPID alive=$HALIVE ready=$ready app_pid=$APPPID raw_size=$(wc -c < "$RAW_LOG" 2>/dev/null | tr -d ' ' || echo 0)"
+          grep -E '^TRACE\|(HOST|START|SYS|HOOKS|IL2CPP|GGP_BASE|ERR)|JSERR' "$RAW_LOG" 2>/dev/null | head -28 || true
+          if [ "$ready" = "1" ] && [ "$HALIVE" = "1" ] && [ -n "$APPPID" ]; then
+            echo "META|attach_attempt_ok=1 frida_host_pid=$HPID host_alive=$HALIVE"
+          else
+            echo "META|attach_attempt_failed ready=$ready host_alive=$HALIVE app_pid=$APPPID"
+            kill "$HPID" 2>/dev/null || true
+            kill -9 "$HPID" 2>/dev/null || true
+            if [ -n "$UIPID" ] && kill -0 "$UIPID" 2>/dev/null; then
+              kill "$UIPID" 2>/dev/null || true
+              sleep 1
+              kill -9 "$UIPID" 2>/dev/null || true
+            fi
             echo "META|broad_crash_logs:"
             adb logcat -d -t 6000 2>/dev/null | grep -E ' (CRASH|DEBUG|libc|libl64|libc64|tombstoned|crash_dump|AndroidRuntime|Unity) *:' | tail -200 | cut -c1-260 || true
-            echo "META|tombstones_ls:"
-            adb shell "ls -l /data/tombstones 2>/dev/null | tail -5" 2>/dev/null | tr -d '\r' || true
-            TS_LATEST=$(adb shell "ls -t /data/tombstones 2>/dev/null | head -1" | tr -d '\r' || true)
-            if [ -n "$TS_LATEST" ]; then
-              echo "META|latest_tombstone=$TS_LATEST"
-              adb shell "cat /data/tombstones/$TS_LATEST 2>/dev/null" | grep -E 'signal|Abort message|backtrace|#[0-9]+ pc|pid:|tid:|Cause:' | head -30 | tr -d '\r' | cut -c1-200 || true
-            fi
             echo "META|fs_log_tail:"
             adb shell tail -30 /data/local/tmp/fs.log 2>/dev/null | tr -d '\r' | cut -c1-240 || true
             echo "META|ps_frida_app:"
-            adb shell "ps -A | grep -E 'frida|freefire'" 2>/dev/null | tr -d '\r' | head -8 || true
+            adb shell "ps -A | grep -E 'fsrv|freefire'" 2>/dev/null | tr -d '\r' | head -8 || true
             echo "META|logcat_crash:"
             adb logcat -d -b crash -t 80 2>/dev/null | tr -d '\r' | cut -c1-260 || true
             echo "META|logcat_main:"
-            adb logcat -d -t 1200 2>/dev/null | grep -E 'com\.dts\.freefiremax|freefire|Fatal signal|FATAL EXCEPTION|Abort message|lmkd|am_proc_died|am_kill|ANR in|Frida|frida' | tail -30 | tr -d '\r' | cut -c1-220 || true
+            adb logcat -d -t 1200 2>/dev/null | grep -E 'com\.dts\.freefiremax|freefire|Fatal signal|FATAL EXCEPTION|Abort message|lmkd|am_proc_died|am_kill|ANR in|fsrv|frida' | tail -30 | tr -d '\r' | cut -c1-220 || true
             echo "META|tombstones:"
             adb shell "ls -l /data/tombstones 2>/dev/null | tail -3" 2>/dev/null | tr -d '\r' || true
             exit 1
           fi
-          HPID=$(cat /tmp/frida.pid 2>/dev/null || true)
-          HALIVE=0
-          if [ -n "$HPID" ] && kill -0 "$HPID" 2>/dev/null; then HALIVE=1; fi
-          echo "META|frida_host_pid=$HPID host_alive=$HALIVE"
 
       - name: UI automation loop
         shell: bash
@@ -606,7 +578,8 @@ jobs:
           set +x
           if [ -f /tmp/frida.pid ]; then kill "$(cat /tmp/frida.pid)" 2>/dev/null || true; fi
           if [ -f /tmp/ui.pid ]; then kill "$(cat /tmp/ui.pid)" 2>/dev/null || true; fi
-          adb shell pkill -f frida-server >/dev/null 2>&1 || true
+          adb shell pkill -f fsrv >/dev/null 2>&1 || true
+          adb shell pkill -f frida-helper >/dev/null 2>&1 || true
           adb emu kill >/dev/null 2>&1 || true
           rm -f /tmp/guest.enc /tmp/guest.tar.gz /tmp/frida-server /tmp/frida-server.xz /tmp/frida-server.gz 2>/dev/null || true
           rm -rf /tmp/gstage /tmp/fvenv apks 2>/dev/null || true

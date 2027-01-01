@@ -26,7 +26,7 @@ const CFG = {
   GGP_JNI_ONLOAD: 0x4db50,
   SUMMARY_MS: 5000,
   MAX_SYS_RING: 40,
-  PROBE_MS: 2000,
+  PROBE_MS: 1000,
   BACKTRACE_FRAMES: 12,
 };
 
@@ -419,26 +419,7 @@ function installIl2cppHooks(base) {
     } catch (e) {}
   });
 
-  // patched tails (should NOT be called if guards 0x32/0x3f unpatched)
-  attach(CFG.IL2CPP_PATCHED_TAIL_94, "PatchedTail94", function (args) {
-    state.counts.patchedTail94++;
-    log("TRACE|ENTER|PATCHED_TAIL_94|w0=0x" + a32(args, 0).toString(16) + " x1=" + args[1] + " x2=" + args[2]);
-  }, function (rv) {
-    try {
-      const c = classifyPtr(rv);
-      log("TRACE|LEAVE|PATCHED_TAIL_94|" + fmtClassify(c));
-    } catch (e) {}
-  });
-  attach(CFG.IL2CPP_PATCHED_TAIL_108, "PatchedTail108", function (args) {
-    state.counts.patchedTail108++;
-    log("TRACE|ENTER|PATCHED_TAIL_108|w0=0x" + a32(args, 0).toString(16) + " x1=" + args[1]);
-  }, function (rv) {
-    try {
-      const c = classifyPtr(rv);
-      log("TRACE|LEAVE|PATCHED_TAIL_108|" + fmtClassify(c));
-    } catch (e) {}
-  });
-
+  // patched tails removed (inline-hook footprint minimization).
   // lazy resolver removed (direct branch thunk only, unstable).
 
   function compactBacktrace(ctx) {
@@ -630,14 +611,12 @@ log("TRACE|CONFIG|il2cpp_w94=0x" + CFG.IL2CPP_KALBAKOLACF.toString(16) +
   " slot87=0x" + CFG.IL2CPP_SLOT_SYM87.toString(16) +
   " isPatched=0x" + CFG.IL2CPP_ISPATCHED.toString(16));
 
-hookDlopen();
 probeModules();
 snapshotExecMaps("init");
 
 setInterval(function () {
   try {
     probeModules();
-    if (!state.hookedDlopen) hookDlopen();
   } catch (e) {}
 }, CFG.PROBE_MS);
 
