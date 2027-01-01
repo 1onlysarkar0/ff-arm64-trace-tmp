@@ -149,7 +149,7 @@ jobs:
         run: |
           set +x
           "$ANDROID_HOME/emulator/emulator" -avd ffarm64 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
-            -accel off -gpu swiftshader_indirect -memory 3072 -cores 2 -camera-back none -camera-front none > /tmp/emulator.log 2>&1 &
+            -no-sdcard -accel off -gpu swiftshader_indirect -memory 3072 -cores 2 -camera-back none -camera-front none > /tmp/emulator.log 2>&1 &
           EMU_PID=$!
           echo "$EMU_PID" > /tmp/emu.pid
           BOOTED=0
@@ -244,7 +244,7 @@ jobs:
           for ATTEMPT in 1 2 3; do
             echo "META|install_attempt=$ATTEMPT"
             adb wait-for-device >/dev/null 2>&1 || true
-            adb install-multiple -r -t --no-streaming apks/base.apk apks/split_config.arm64_v8a.apk apks/split_asset_pack_install_time.apk > /tmp/install.log 2>&1
+            perl -e 'alarm shift; exec @ARGV' 420 adb install-multiple -r -t --no-streaming apks/base.apk apks/split_config.arm64_v8a.apk apks/split_asset_pack_install_time.apk > /tmp/install.log 2>&1
             IRC=$?
             tail -8 /tmp/install.log || true
             PM=$(adb shell pm path com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)
