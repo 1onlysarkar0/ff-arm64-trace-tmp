@@ -44,8 +44,10 @@ const state = {
   ggpBase: null,
   hookedIl2cpp: false,
   hookedGgp: false,
+  hookedThorGfp: false,
   hookedDlopen: false,
   modulesSeen: {},
+  gfpCalls: {},
   counts: {
     tag94: 0, tag108: 0, sym86: 0, sym87: 0,
     isPatched: 0, getPatch: 0, patchedTail94: 0, patchedTail108: 0,
@@ -60,6 +62,7 @@ const state = {
   sysRing: [],
   tag94Hit: false,
   tag108Hit: false,
+  stopSent: false,
 };
 
 /* ---------------- byte helpers ---------------- */
@@ -139,7 +142,7 @@ function classifyPtr(addr) {
     if (!addr || addr.isNull()) { out.kind = "null"; return out; }
     const b = readU8(addr, 0x30);
     if (!b) { out.kind = "unreadable"; return out; }
-    out.hdr = hex(b, 0x18);
+    out.hdr = hex(b, 8);
 
     // (1) native [u32 len][data...]; prefix reads capped at 8 bytes
     const n = u32le(b, 0);
@@ -268,6 +271,9 @@ function onInterestingModule(name, m) {
   state.modulesSeen[name] = { base: m.base.toString(), size: m.size };
   log("TRACE|MODLOAD|name=" + name + " base=" + m.base + " size=0x" + m.size.toString(16) + " path=" + (m.path || "-"));
   const lname = name.toLowerCase();
+  if (lname.indexOf("thor") !== -1) {
+    installThorGfpHooks(m);
+  }
   if (lname.indexOf("libggp") !== -1) {
     state.ggpBase = m.base;
     log("TRACE|GGP_BASE|base=" + m.base + " size=0x" + m.size.toString(16) +
@@ -308,7 +314,8 @@ function probeModules() {
       const m = mods[i];
       const ln = m.name.toLowerCase();
       if (ln.indexOf("il2cpp") !== -1 || ln.indexOf("ggp") !== -1 || ln.indexOf("bifrost") !== -1 ||
-          ln.indexOf("anti") !== -1 || ln.indexOf("guard") !== -1 || ln === "libmain.so" || ln === "libunity.so") {
+          ln.indexOf("thor") !== -1 || ln.indexOf("anti") !== -1 || ln.indexOf("guard") !== -1 ||
+          ln === "libmain.so" || ln === "libunity.so") {
         onInterestingModule(m.name, m);
       }
     }
@@ -348,7 +355,8 @@ function hookDlopen() {
             try {
               const p = this.p || "";
               const lp = p.toLowerCase();
-              if (lp.indexOf("il2cpp") !== -1 || lp.indexOf("ggp") !== -1 || lp.indexOf("bifrost") !== -1 || lp.indexOf("anti") !== -1) {
+              if (lp.indexOf("il2cpp") !== -1 || lp.indexOf("ggp") !== -1 || lp.indexOf("bifrost") !== -1 ||
+                  lp.indexOf("thor") !== -1 || lp.indexOf("anti") !== -1) {
                 state.counts.dlopenTarget++;
                 log("TRACE|DLOPEN|" + t.label + "|path=" + p + " ret=" + rv + " mod=" + modTag(rv));
                 setTimeout(probeModules, 150);
@@ -540,6 +548,60 @@ function maybeStopBoth() {
   } catch (e) {}
 }
 
+/* ---------------- libthor_utils global_func_ptr table ---------------- */
+function installThorGfpHooks(m) {
+  if (state.hookedThorGfp) return;
+  let table = null;
+  try { table = m.findExportByName("global_func_ptr"); } catch (e) {}
+  if (!table) {
+    try { table = Module.findExportByName("libthor_utils.so", "global_func_ptr"); } catch (e) {}
+  }
+  if (!table) {
+    log("TRACE|GFP|export_missing mod=" + m.name + " base=" + m.base);
+    return;
+  }
+  state.hookedThorGfp = true;
+  log("TRACE|GFP_TABLE|table=" + table + " mod=" + modTag(table));
+  for (let i = 0; i < 10; i++) {
+    let fp = null;
+    try { fp = table.add(i * 8).readPointer(); } catch (e) { fp = null; }
+    if (!fp || fp.isNull()) {
+      log("TRACE|GFP_SLOT|i=" + i + " target=null");
+      continue;
+    }
+    log("TRACE|GFP_SLOT|i=" + i + " target=" + modTag(fp));
+    (function (idx, addr) {
+      try {
+        Interceptor.attach(addr, {
+          onEnter: function (args) {
+            const n = (state.gfpCalls[idx] || 0) + 1;
+            state.gfpCalls[idx] = n;
+            this.gfpSeq = n;
+            this.logIt = n <= 160;
+            if (this.logIt) {
+              log("TRACE|ENTER|GFP" + idx + "|n=" + n +
+                " x0=" + args[0] + " x0mod=" + modTag(args[0]) +
+                " x1=" + args[1] + " x1mod=" + modTag(args[1]) +
+                " x2=" + args[2] + " x2mod=" + modTag(args[2]) +
+                " x3=" + args[3] + " x3mod=" + modTag(args[3]));
+            }
+          },
+          onLeave: function (rv) {
+            if (!this.logIt) return;
+            try {
+              const c = classifyPtr(rv);
+              log("TRACE|LEAVE|GFP" + idx + "|n=" + this.gfpSeq +
+                " rv=" + rv + " rvmod=" + modTag(rv) + " " + fmtClassify(c));
+            } catch (e) {}
+          }
+        });
+      } catch (e) {
+        log("TRACE|ERR|attach_gfp" + idx + " " + String(e));
+      }
+    })(i, fp);
+  }
+}
+
 /* ---------------- libGGP direct hooks ---------------- */
 function installGgpHooks(base) {
   if (state.hookedGgp) return;
@@ -598,6 +660,10 @@ function emitSummary() {
     const keys = Object.keys(state.isPatchedIds);
     for (let i = 0; i < keys.length && i < 60; i++) ip.push("0x" + Number(keys[i]).toString(16) + ":" + state.isPatchedIds[keys[i]]);
     log("SUMMARY|isPatchedIds|" + ip.join(","));
+    const gfp = [];
+    const gkeys = Object.keys(state.gfpCalls);
+    for (let i = 0; i < gkeys.length; i++) gfp.push("g" + gkeys[i] + ":" + state.gfpCalls[gkeys[i]]);
+    log("SUMMARY|gfpCalls|" + gfp.join(","));
   } catch (e) {}
 }
 
