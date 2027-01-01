@@ -34,11 +34,74 @@ cb2:
 .size cb2, .-cb2
 
 // Callback 3: libil2cpp DT_INIT calls global_func_ptr[3](base, text_va, text_size).
-// Return cleanly; the dynamic loader ignores DT_INIT's return value.
+// Original libthor_utils callback decrypts every 6th full text page (i % 6 == 0)
+// by XORing all 0x1000 bytes with 0xe8, temporarily making the range RWX.
+// x0 = ELF load bias, x1 = text vaddr, x2 = text size.
 .balign 16
 .type cb3, %function
 cb3:
-    mov x0, xzr
+    stp x19, x20, [sp, #-16]!
+    add x9, x0, x1              // x9 = text start
+    lsr x10, x2, #12            // x10 = full page count (size >> 12)
+    cbz x10, .Lcb3_done
+
+    // Mprotect range covering all chunks we will touch: floor(text start)
+    // through end of last i%6==0 chunk (rounded up to a page).
+    sub x12, x10, #1
+    mov x13, #6
+    udiv x12, x12, x13
+    mul x12, x12, x13
+    add x12, x12, #1
+    lsl x12, x12, #12
+    add x12, x9, x12
+    add x12, x12, #0xfff
+    mov x13, #-4096
+    and x12, x12, x13           // end page
+    and x11, x9, x13            // start page
+    sub x20, x12, x11           // length
+    mov x19, x11                // start page
+
+    mov x0, x11
+    mov x1, x20
+    mov w2, #7                  // PROT_READ | PROT_WRITE | PROT_EXEC
+    mov x8, #226                // __NR_mprotect
+    svc #0
+
+    mov x11, #0                 // page index mod 6
+.Lcb3_loop:
+    cbz x10, .Lcb3_restore
+    cbnz x11, .Lcb3_next
+
+    mov x12, x9
+    add x13, x9, #0x1000
+    movz x14, #0xe8e8
+    movk x14, #0xe8e8, lsl #16
+    movk x14, #0xe8e8, lsl #32
+    movk x14, #0xe8e8, lsl #48
+.Lcb3_xor:
+    ldr x15, [x12]
+    eor x15, x15, x14
+    str x15, [x12], #8
+    cmp x12, x13
+    b.lo .Lcb3_xor
+
+.Lcb3_next:
+    add x9, x9, #0x1000
+    sub x10, x10, #1
+    add x11, x11, #1
+    cmp x11, #6
+    b.lo .Lcb3_loop
+    mov x11, #0
+    b .Lcb3_loop
+
+.Lcb3_restore:
+    mov x0, x19
+    mov x1, x20
+    mov w2, #5                  // PROT_READ | PROT_EXEC
+    mov x8, #226
+    svc #0
+.Lcb3_done:
+    ldp x19, x20, [sp], #16
     ret
 .size cb3, .-cb3
 
