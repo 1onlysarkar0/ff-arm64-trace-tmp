@@ -26,10 +26,10 @@ COMPONENT = os.environ.get("TARGET_COMPONENT", "").strip()
 KEYWORD_GROUPS = [
     (0, "anr-wait", [r"isn't responding", r"not responding", r"\bwait\b"]),
     (0, "allow-permission", [r"\ballow\b", r"while using the app", r"only this time", r"\baccept\b", r"\bagree\b"]),
-    (1, "start", [r"tap to begin", r"tap to start", r"tap to login", r"tap to enter", r"\bstart\b", r"\bbegin\b", "시작", "开始", "スタート"]),
-    (2, "guest", [r"\bguest\b", r"login with guest", r"continue as guest", r"play as guest", "游客", "ゲスト", "게스트"]),
-    (3, "confirm", [r"\bconfirm\b", r"\bok\b", r"\bcontinue\b", r"\benter\b", r"\bnext\b", r"got it", r"\byes\b", "확인", "确定", "確認"]),
-    (4, "dismiss", [r"\bclose\b", r"\bskip\b", r"no thanks", r"not now", r"\blater\b", r"\brefresh\b", r"\bretry\b", "닫기", "关闭", "閉じる"]),
+    (1, "start", [r"tap to begin", r"tap to start", r"tap to login", r"tap to enter", r"\bstart\b", r"\bbegin\b", "�<o�z'", "��?��<", "�'��'�Ɵ�Ɵ^"]),
+    (2, "guest", [r"\bguest\b", r"login with guest", r"continue as guest", r"play as guest", "������", "�'��'�Ɵ^", "��O�SϡS�"]),
+    (3, "confirm", [r"\bconfirm\b", r"\bok\b", r"\bcontinue\b", r"\benter\b", r"\bnext\b", r"got it", r"\byes\b", "�T�?�", "�����s", "�����?"]),
+    (4, "dismiss", [r"\bclose\b", r"\bskip\b", r"no thanks", r"not now", r"\blater\b", r"\brefresh\b", r"\bretry\b", "�<����", "�.��-�", "�-%�?~�'<"]),
 ]
 
 
@@ -40,18 +40,6 @@ def adb(args, timeout=20):
         return p.returncode, p.stdout, p.stderr
     except Exception as e:
         return -1, "", str(e)
-
-
-def update_size_from_text(out):
-    global W, H
-    # Prefer current rotated window-manager dimensions when present.
-    for pat in (r"\bcur=(\d+)x(\d+)", r"\binit=(\d+)x(\d+)"):
-        m = re.search(pat, out)
-        if m:
-            w, h = int(m.group(1)), int(m.group(2))
-            if 100 <= w <= 4000 and 100 <= h <= 4000:
-                W, H = w, h
-                return
 
 
 def detect_orientation():
@@ -106,13 +94,12 @@ def focus_state():
     foc = focused_app.lower()
     pkg = PKG.lower()
     app_foreground = pkg in cur
-    dialog_overlay = any(k in cur for k in (
-        "not responding", "isn't responding", "has stopped", "keeps stopping",
-        "permissioncontroller", "grantpermissions"))
-    # If the focused app is the target but another window (ANR/permission dialog)
-    # holds mCurrentFocus, treat it as a dialog overlay on top of the app.
-    app_dialog = (pkg in foc) and not app_foreground and (dialog_overlay or ("launcher" not in cur))
-    return current, focused_app, app_foreground, app_dialog
+    is_anr = ("not responding" in cur) or ("isn't responding" in cur)
+    dialog_overlay = is_anr or any(k in cur for k in (
+        "has stopped", "keeps stopping", "permissioncontroller", "grantpermissions"))
+    app_dialog = (not app_foreground) and dialog_overlay and (
+        (pkg in foc) or ("launcher" not in cur))
+    return current, focused_app, app_foreground, app_dialog, is_anr
 
 
 def app_alive():
@@ -130,8 +117,33 @@ def refocus_app():
     return rc == 0
 
 
+def clear_anr():
+    """Dismiss a SystemUI/ANR dialog that would otherwise steal focus."""
+    adb(["shell", "input", "keyevent", "4"], timeout=10)
+    time.sleep(0.5)
+    cur, _ = focused()
+    lc = cur.lower()
+    if "not responding" in lc or "isn't responding" in lc:
+        adb(["shell", "input", "keyevent", "61"], timeout=10)
+        time.sleep(0.2)
+        adb(["shell", "input", "keyevent", "66"], timeout=10)
+        time.sleep(1.5)
+    cur, _ = focused()
+    lc = cur.lower()
+    if "not responding" in lc or "isn't responding" in lc:
+        rc, out, _ = adb(["shell", "pidof", "com.android.systemui"], timeout=10)
+        pids = [p for p in out.strip().split() if p.isdigit()]
+        for p in pids:
+            adb(["shell", "kill", "-9", p], timeout=10)
+        print("UI|anr_kill_systemui pids=" + ",".join(pids), flush=True)
+        time.sleep(8)
+        adb(["shell", "wm", "dismiss-keyguard"], timeout=10)
+        adb(["shell", "input", "keyevent", "82"], timeout=10)
+        time.sleep(2)
+
+
 def dismiss_dialog():
-    """Best-effort dismissal of an ANR/permission dialog overlay."""
+    """Best-effort dismissal of a permission/error dialog overlay."""
     xml = dump_ui()
     ok, _ = parse_and_tap(xml) if xml else (False, "no-xml")
     if not ok:
@@ -151,21 +163,22 @@ def dump_ui():
 
 
 def hit_check():
-    """Return (has94, has108) from TRACE lines only."""
+    """Return (magic94, magic108, stop) from recent TRACE lines only."""
     try:
         with open(RAW_LOG, "r", errors="replace") as f:
             try:
                 f.seek(0, os.SEEK_END)
                 size = f.tell()
-                f.seek(max(0, size - 500000))
+                f.seek(max(0, size - 2000000))
             except Exception:
                 pass
             data = f.read()
     except FileNotFoundError:
-        return False, False
-    has94 = ("ENTER|KALBAKOLACF" in data) or ("MAGIC94" in data)
-    has108 = ("ENTER|FBFCOJBFBFP" in data) or ("MAGIC108" in data)
-    return has94, has108
+        return False, False, False
+    has94 = "SUMMARY|MAGIC94|KALBAKOLACF" in data
+    has108 = "SUMMARY|MAGIC108|FBFCOJBFBFP" in data
+    stop = ("SUMMARY|STOP" in data) or ("TRACE|HOST|stop_received" in data) or (has94 and has108)
+    return has94, has108, stop
 
 
 def parse_and_tap(xml):
@@ -251,26 +264,34 @@ def main():
     loop_i = 0
     last = ""
     last_focus = ""
+    last_refocus = 0.0
     gone_checks = 0
     print(f"UI|init screen={W}x{H} cap={CAP_SECS}", flush=True)
 
     app_seen = False
-    launch_deadline = time.time() + 180.0
+    launch_deadline = time.time() + 240.0
 
     while time.time() < deadline:
-        has94, has108 = hit_check()
-        if has94 and has108:
+        has94, has108, stop = hit_check()
+        if stop:
             time.sleep(4)
-            print("UI|stop both-wrapper-hits", flush=True)
+            print(f"UI|stop done has94={has94} has108={has108} stop={stop}", flush=True)
             return 0
 
-        current, foc_app, app_foreground, app_dialog = focus_state()
+        current, foc_app, app_foreground, app_dialog, is_anr = focus_state()
 
         # Focus lines only when they change.
         foc_line = current + " ; " + foc_app
         if foc_line != last_focus:
             print("UI|focus " + foc_line, flush=True)
             last_focus = foc_line
+
+        if is_anr:
+            clear_anr()
+            print("UI|anr_cleared", flush=True)
+            time.sleep(POLL)
+            loop_i += 1
+            continue
 
         if app_dialog:
             dismiss_dialog()
@@ -301,7 +322,9 @@ def main():
 
         # App is alive. Ensure it is foreground; refocus (never force-stop) if not.
         if not app_foreground:
-            refocus_app()
+            if time.time() - last_refocus >= 8.0:
+                refocus_app()
+                last_refocus = time.time()
             time.sleep(POLL)
             loop_i += 1
             continue
@@ -328,8 +351,8 @@ def main():
         loop_i += 1
         time.sleep(POLL)
 
-    has94, has108 = hit_check()
-    print(f"UI|stop cap-reached has94={has94} has108={has108}", flush=True)
+    has94, has108, stop = hit_check()
+    print(f"UI|stop cap-reached has94={has94} has108={has108} stop={stop}", flush=True)
     return 0
 
 

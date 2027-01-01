@@ -304,11 +304,15 @@ def main():
     script.on("message", on_message)
     print("TRACE|HOST|loading_script elapsed=%.1f" % (now() - t0), flush=True)
     if MODE not in ("attach", "attach_existing"):
+        # Spawn gating: install hooks before the app executes any code, then resume.
+        script.load()
+        print("TRACE|HOST|script_loaded_pre_resume pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
         print("TRACE|HOST|resuming pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
         dev.resume(pid)
         print("TRACE|HOST|resumed pid=" + str(pid) + " resumed=1 elapsed=%.1f" % (now() - t0), flush=True)
-    script.load()
-    print("TRACE|HOST|script_loaded pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
+    else:
+        script.load()
+        print("TRACE|HOST|script_loaded pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)
     if MODE in ("attach", "attach_existing"):
         print("TRACE|HOST|attach_mode_no_resume pid=" + str(pid) + " mode=" + MODE + " elapsed=%.1f" % (now() - t0), flush=True)
     print("TRACE|HOST|ready pid=" + str(pid) + " elapsed=%.1f" % (now() - t0), flush=True)

@@ -612,11 +612,13 @@ log("TRACE|CONFIG|il2cpp_w94=0x" + CFG.IL2CPP_KALBAKOLACF.toString(16) +
   " isPatched=0x" + CFG.IL2CPP_ISPATCHED.toString(16));
 
 probeModules();
+hookDlopen();
 snapshotExecMaps("init");
 
 setInterval(function () {
   try {
     probeModules();
+    if (!state.hookedDlopen) hookDlopen();
   } catch (e) {}
 }, CFG.PROBE_MS);
 
