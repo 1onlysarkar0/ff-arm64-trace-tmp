@@ -627,7 +627,16 @@ function installThorGfpHooks(m) {
                 " x0=" + args[0] + " x0mod=" + modTag(args[0]) +
                 " x1=" + args[1] + " x1mod=" + modTag(args[1]) +
                 " x2=" + args[2] + " x2mod=" + modTag(args[2]) +
-                " x3=" + args[3] + " x3mod=" + modTag(args[3]));
+                " x3=" + args[3] + " x3mod=" + modTag(args[3]) +
+                " x4=" + args[4] + " x5=" + args[5]);
+              if (idx === 4 && n <= 2) {
+                try {
+                  const bt = Thread.backtrace(this.context, Backtracer.ACCURATE);
+                  const frames = [];
+                  for (let bi = 0; bi < bt.length && bi < 12; bi++) frames.push(modTag(bt[bi]));
+                  log("TRACE|BT|GFP4|frames=" + frames.join(" <- "));
+                } catch (eBt) {}
+              }
             }
           },
           onLeave: function (rv) {

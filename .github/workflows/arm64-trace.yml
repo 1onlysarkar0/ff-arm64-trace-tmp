@@ -242,15 +242,18 @@ jobs:
         shell: bash
         run: |
           set +x
-          python3 - <<'PY'
-          import base64
-          raw = open("stub/libthor_utils.stub.b64", "r").read()
-          out = base64.b64decode("".join(raw.split()))
-          open("/tmp/libthor_utils.stub.so", "wb").write(out)
-          print("META|thor_stub_local_bytes=" + str(len(out)))
-          PY
-          LOCAL_SHA=$(sha256sum /tmp/libthor_utils.stub.so | awk '{print $1}')
-          echo "META|thor_stub_sha=$LOCAL_SHA"
+          THOR_MODE=stub
+          THOR_SRC=/tmp/libthor_utils.stub.so
+          if [ -s apks/libthor_utils.orig.so ]; then
+            cp apks/libthor_utils.orig.so /tmp/libthor_utils.orig.so
+            THOR_MODE=original
+            THOR_SRC=/tmp/libthor_utils.orig.so
+            echo "META|thor_original_local_bytes=$(stat -f '%z' /tmp/libthor_utils.orig.so 2>/dev/null || echo 0)"
+          else
+            python3 -c 'import base64; raw=open("stub/libthor_utils.stub.b64", "r").read(); out=base64.b64decode("".join(raw.split())); open("/tmp/libthor_utils.stub.so", "wb").write(out); print("META|thor_stub_local_bytes=" + str(len(out)))'
+          fi
+          LOCAL_SHA=$(sha256sum "$THOR_SRC" | awk '{print $1}')
+          echo "META|thor_mode=$THOR_MODE thor_sha=$LOCAL_SHA"
           LIBFILE=$(adb shell "find /data/app -type f -name libthor_utils.so 2>/dev/null | head -1" | tr -d '\r' || true)
           if [ -z "$LIBFILE" ]; then
             echo "META|thor_lib_missing"
@@ -260,13 +263,13 @@ jobs:
           ORIG_META=$(adb shell "stat -c '%a %u:%g' '$LIBFILE' 2>/dev/null" | tr -d '\r' || true)
           echo "META|thor_lib_path=$LIBFILE orig_size=$ORIG_SIZE orig_meta=$ORIG_META"
           adb shell "cp -p '$LIBFILE' /data/local/tmp/thor.orig.so && chmod 600 /data/local/tmp/thor.orig.so" >/dev/null
-          adb push /tmp/libthor_utils.stub.so /data/local/tmp/thor.stub.so >/dev/null
+          adb push "$THOR_SRC" /data/local/tmp/thor.stub.so >/dev/null
           adb shell "cat /data/local/tmp/thor.stub.so > '$LIBFILE'"
           NEW_SIZE=$(adb shell "stat -c '%s' '$LIBFILE' 2>/dev/null" | tr -d '\r' || true)
           CMP_OK=$(adb shell "cmp -s /data/local/tmp/thor.stub.so '$LIBFILE' && echo 1 || echo 0" | tr -d '\r' || true)
           NEW_META=$(adb shell "stat -c '%a %u:%g' '$LIBFILE' 2>/dev/null" | tr -d '\r' || true)
           echo "$LIBFILE" > /tmp/thor_lib_path.txt
-          echo "META|thor_stub_installed local_bytes=$(stat -f '%z' /tmp/libthor_utils.stub.so 2>/dev/null || echo 0) new_size=$NEW_SIZE bytes_match=$CMP_OK new_meta=$NEW_META"
+          echo "META|thor_installed mode=$THOR_MODE local_bytes=$(stat -f '%z' "$THOR_SRC" 2>/dev/null || echo 0) new_size=$NEW_SIZE bytes_match=$CMP_OK new_meta=$NEW_META"
           if [ "$CMP_OK" != "1" ]; then
             echo "META|thor_stub_verify_failed"
             exit 1
