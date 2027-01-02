@@ -595,7 +595,12 @@ jobs:
             sleep 2
             adb logcat -c >/dev/null 2>&1 || true
             adb shell am start -n "$COMPONENT" >/dev/null 2>&1 || adb shell monkey -p "$TARGET_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
-            EARLY_PID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)
+            EARLY_PID=""
+            for i in $(seq 1 30); do
+              EARLY_PID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)
+              if [ -n "$EARLY_PID" ]; then break; fi
+              sleep 2
+            done
             echo "META|attach_early_launch pid=$EARLY_PID component=$COMPONENT"
           else
             EXISTING_PID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)
@@ -610,17 +615,27 @@ jobs:
           if [ -z "$PSF" ]; then restart_frida; fi
           : > "$RAW_LOG"
           echo "META|trace_attempt begin mode=$TRACE_MODE host_mode=$HOST_MODE thor_lib=$(cat /tmp/thor_lib_path.txt 2>/dev/null || true)"
-          nohup env FRIDA_SCRIPT="$FRIDA_SCRIPT" FRIDA_MODE="$HOST_MODE" ATTACH_PID="$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)" /tmp/fvenv/bin/python run_frida.py > "$RAW_LOG" 2>&1 < /dev/null &
-          echo $! > /tmp/frida.pid
           ready=0
-          for i in $(seq 1 90); do
-            if grep -qE '^TRACE\|HOST\|ready' "$RAW_LOG" 2>/dev/null; then ready=1; break; fi
-            FHPID=$(cat /tmp/frida.pid 2>/dev/null || true)
-            if [ -n "$FHPID" ] && ! kill -0 "$FHPID" 2>/dev/null; then
-              echo "META|frida_host_died pid=$FHPID"
-              break
+          for HOST_TRY in 1 2; do
+            echo "META|host_launch_attempt=$HOST_TRY mode=$TRACE_MODE host_mode=$HOST_MODE"
+            if [ "$HOST_TRY" = "2" ]; then
+              restart_frida
             fi
-            sleep 2
+            CUR_PID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)
+            echo "META|host_launch_pid=$CUR_PID"
+            nohup env FRIDA_SCRIPT="$FRIDA_SCRIPT" FRIDA_MODE="$HOST_MODE" ATTACH_PID="$CUR_PID" /tmp/fvenv/bin/python run_frida.py >> "$RAW_LOG" 2>&1 < /dev/null &
+            echo $! > /tmp/frida.pid
+            for i in $(seq 1 90); do
+              if grep -qE '^TRACE\|HOST\|ready' "$RAW_LOG" 2>/dev/null; then ready=1; break; fi
+              FHPID=$(cat /tmp/frida.pid 2>/dev/null || true)
+              if [ -n "$FHPID" ] && ! kill -0 "$FHPID" 2>/dev/null; then
+                echo "META|frida_host_died pid=$FHPID attempt=$HOST_TRY"
+                break
+              fi
+              sleep 2
+            done
+            if [ "$ready" = "1" ]; then break; fi
+            echo "META|host_launch_failed attempt=$HOST_TRY"
           done
           if [ "$ready" = "1" ]; then
             nohup env ADB=adb RAW_LOG="$RAW_LOG" UI_W=540 UI_H=960 CAP_SECS=1200 POLL=1.0 TARGET_COMPONENT="$(cat /tmp/component.txt 2>/dev/null || true)" python3 ui_loop.py > /tmp/ui.log 2>&1 &

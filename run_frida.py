@@ -221,6 +221,27 @@ def attach_with_retry(dev, pid, retries=7, delay=1.0, t0=None):
     raise last
 
 
+def attach_retry_refresh(dev, pid, t0, attempts=6, delay=3.0):
+    """Retry attach to a running pid, refreshing the USB device on each failure."""
+    last = None
+    cur_dev = dev
+    for i in range(attempts):
+        try:
+            session = cur_dev.attach(pid)
+            print("TRACE|HOST|attach_ok pid=" + str(pid) + " attempt=" + str(i + 1) + " elapsed=%.1f" % (now() - t0), flush=True)
+            return cur_dev, session
+        except Exception as e:
+            last = e
+            print("TRACE|HOST|attach_retry n=" + str(i + 1) + " err=" + type(e).__name__ + ": " + str(e)[:160] + " elapsed=%.1f" % (now() - t0), flush=True)
+            if i < attempts - 1:
+                time.sleep(delay)
+                try:
+                    cur_dev = frida.get_usb_device(timeout=30)
+                except Exception:
+                    pass
+    raise last
+
+
 def spawn_flow(dev, t0):
     print("TRACE|HOST|spawning pkg=" + PKG + " elapsed=%.1f" % (now() - t0), flush=True)
     pid = dev.spawn([PKG], timeout=90)
@@ -260,11 +281,11 @@ def main():
             else:
                 pid = None
             if pid is None:
-                pid = find_pid(timeout=10.0)
+                pid = find_pid(timeout=float(os.environ.get("ATTACH_PID_WAIT", "45")))
             if pid is None:
                 raise RuntimeError("attach_existing_pid_missing")
         print("TRACE|HOST|attaching pid=" + str(pid) + " mode=" + MODE + " elapsed=%.1f" % (now() - t0), flush=True)
-        session = dev.attach(pid)
+        dev, session = attach_retry_refresh(dev, pid, t0, attempts=int(os.environ.get("ATTACH_RETRIES", "6")))
         print("TRACE|HOST|attached pid=" + str(pid) + " mode=" + MODE + " elapsed=%.1f" % (now() - t0), flush=True)
     else:
         pid, session = spawn_flow(dev, t0)
