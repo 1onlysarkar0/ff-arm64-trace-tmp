@@ -242,28 +242,76 @@ jobs:
         run: |
           set +x
           set +e
-          INSTALL_OK=0
-          for ATTEMPT in 1 2 3; do
-            echo "META|install_attempt=$ATTEMPT"
-            adb wait-for-device >/dev/null 2>&1 || true
-            perl -e 'alarm shift; exec @ARGV' 300 adb install-multiple -r -t --no-streaming apks/base.apk apks/split_config.arm64_v8a.apk apks/split_asset_pack_install_time.apk > /tmp/install.log 2>&1
-            IRC=$?
-            tail -8 /tmp/install.log || true
-            PM=$(adb shell pm path com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)
-            if [ "$IRC" = "0" ] && [ -n "$PM" ]; then INSTALL_OK=1; break; fi
-            echo "META|install_retry=$ATTEMPT rc=$IRC pm_empty=$([ -z "$PM" ] && echo 1 || echo 0)"
-            adb shell pm path android >/dev/null 2>&1 || true
-            sleep 25
+          adb wait-for-device >/dev/null 2>&1 || true
+          adb kill-server >/dev/null 2>&1 || true
+          sleep 2
+          adb start-server >/dev/null 2>&1 || true
+          adb wait-for-device >/dev/null 2>&1 || true
+          APK_NAMES="base.apk split_config.arm64_v8a.apk split_asset_pack_install_time.apk"
+          for F in $APK_NAMES; do
+            PUSH_OK=0
+            EXPECTED=$(stat -f %z "apks/$F" 2>/dev/null || echo 0)
+            for ATTEMPT in 1 2 3 4; do
+              echo "META|push_begin file=$F attempt=$ATTEMPT expected=$EXPECTED"
+              adb push "apks/$F" "/data/local/tmp/$F" > "/tmp/push_$F.log" 2>&1
+              RC=$?
+              ACTUAL=$(adb shell stat -c %s "/data/local/tmp/$F" 2>/dev/null | tr -d '\r' || echo 0)
+              if [ "$RC" = 0 ] && [ "$ACTUAL" = "$EXPECTED" ]; then
+                PUSH_OK=1
+                echo "META|push_ok file=$F bytes=$ACTUAL"
+                break
+              fi
+              echo "META|push_retry file=$F rc=$RC actual=$ACTUAL expected=$EXPECTED"
+              tail -5 "/tmp/push_$F.log" 2>/dev/null | cut -c1-300 || true
+              sleep 15
+              adb wait-for-device >/dev/null 2>&1 || true
+            done
+            if [ "$PUSH_OK" != 1 ]; then
+              echo "META|push_failed file=$F"
+              exit 1
+            fi
           done
+          INSTALL_OK=0
+          for ATTEMPT in 1 2; do
+            echo "META|session_install_attempt=$ATTEMPT"
+            CREATE_OUT=$(adb shell pm install-create -r -t 2>&1 | tr -d '\r')
+            echo "META|install_create=$CREATE_OUT"
+            SID=$(printf '%s' "$CREATE_OUT" | grep -oE '\[[0-9]+\]' | grep -oE '[0-9]+' | head -1)
+            if [ -z "$SID" ]; then SID=$(printf '%s' "$CREATE_OUT" | grep -oE '[0-9]+' | head -1); fi
+            if [ -z "$SID" ]; then sleep 15; continue; fi
+            WRITE_FAIL=0
+            for F in $APK_NAMES; do
+              SZ=$(stat -f %z "apks/$F" 2>/dev/null || echo 0)
+              SPLIT=${F%.apk}
+              WOUT=$(adb shell pm install-write -S "$SZ" "$SID" "$SPLIT" "/data/local/tmp/$F" 2>&1 | tr -d '\r')
+              echo "META|install_write file=$F split=$SPLIT out=$(printf '%s' "$WOUT" | tail -1 | cut -c1-220)"
+              echo "$WOUT" | grep -qiE 'Success|OK' || WRITE_FAIL=1
+            done
+            if [ "$WRITE_FAIL" = 0 ]; then
+              COUT=$(adb shell pm install-commit "$SID" 2>&1 | tr -d '\r')
+              echo "META|install_commit=$(printf '%s' "$COUT" | tail -3 | cut -c1-500)"
+              echo "$COUT" | grep -qiE 'Success' && INSTALL_OK=1
+            fi
+            PM=$(adb shell pm path com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)
+            echo "$PM" | grep -q '^package:' && INSTALL_OK=1
+            [ "$INSTALL_OK" = 1 ] && break
+            sleep 20
+          done
+          if [ "$INSTALL_OK" != 1 ]; then
+            echo "META|streaming_fallback_begin"
+            perl -e 'alarm shift; exec @ARGV' 420 adb install-multiple -r -t \
+              apks/base.apk apks/split_config.arm64_v8a.apk apks/split_asset_pack_install_time.apk > /tmp/install_fallback.log 2>&1
+            tail -30 /tmp/install_fallback.log 2>/dev/null | cut -c1-500 || true
+            PM=$(adb shell pm path com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)
+            echo "$PM" | grep -q '^package:' && INSTALL_OK=1
+          fi
           PM=$(adb shell pm path com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)
           echo "META|pm_path=$PM install_ok=$INSTALL_OK"
-          if [ "$INSTALL_OK" != "1" ] || [ -z "$PM" ]; then
+          if [ "$INSTALL_OK" != "1" ] || ! echo "$PM" | grep -q '^package:'; then
             echo "META|install_failed"
-            echo "META|install_log_tail_begin"
-            tail -120 /tmp/install.log 2>/dev/null | cut -c1-500 || true
-            echo "META|install_log_tail_end"
             exit 1
           fi
+          adb shell rm -f /data/local/tmp/base.apk /data/local/tmp/split_config.arm64_v8a.apk /data/local/tmp/split_asset_pack_install_time.apk >/dev/null 2>&1 || true
           AUID=$(adb shell dumpsys package com.dts.freefiremax 2>/dev/null | grep -m1 userId= | sed 's/.*userId=//' | tr -d '\r ' || true)
           echo "META|app_uid=$AUID"
           echo "$AUID" | grep -qE '^[0-9]+$' || { echo "META|uid_failed"; exit 1; }
