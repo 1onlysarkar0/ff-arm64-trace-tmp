@@ -13,7 +13,7 @@ jobs:
     env:
       TARGET_PKG: com.dts.freefiremax
       RAW_LOG: /tmp/frida_raw.log
-      FRIDA_RUN_MODE: spawn
+      FRIDA_RUN_MODE: attach_early
     steps:
       - name: Print arch / hardware
         shell: bash
@@ -577,24 +577,34 @@ jobs:
             echo "META|frida_server_restarted=$ps"
           }
           TRACE_MODE="${FRIDA_RUN_MODE:-spawn}"
+          HOST_MODE="$TRACE_MODE"
+          COMPONENT="$(cat /tmp/component.txt 2>/dev/null || echo "$TARGET_PKG/com.dts.freefireth.FFMainActivity")"
           if [ "$TRACE_MODE" = "spawn" ]; then
             adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
             sleep 2
             adb logcat -c >/dev/null 2>&1 || true
+          elif [ "$TRACE_MODE" = "attach_early" ]; then
+            HOST_MODE="attach_existing"
+            adb shell am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
+            sleep 2
+            adb logcat -c >/dev/null 2>&1 || true
+            adb shell am start -n "$COMPONENT" >/dev/null 2>&1 || adb shell monkey -p "$TARGET_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+            EARLY_PID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)
+            echo "META|attach_early_launch pid=$EARLY_PID component=$COMPONENT"
           else
             EXISTING_PID=$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)
             echo "META|attach_existing_pid=$EXISTING_PID prelaunch_pid=$(cat /tmp/prelaunch.pid 2>/dev/null || true)"
             if [ -z "$EXISTING_PID" ]; then
               echo "META|attach_existing_missing_relaunch=1"
-              adb shell am start -n "$(cat /tmp/component.txt 2>/dev/null || echo "$TARGET_PKG/com.dts.freefireth.FFMainActivity")" >/dev/null 2>&1 || true
+              adb shell am start -n "$COMPONENT" >/dev/null 2>&1 || true
               sleep 45
             fi
           fi
           PSF=$(adb shell "ps -A 2>/dev/null | grep fsrv" 2>/dev/null | tr -d '\r' | head -1 || true)
           if [ -z "$PSF" ]; then restart_frida; fi
           : > "$RAW_LOG"
-          echo "META|trace_attempt begin mode=$TRACE_MODE thor_lib=$(cat /tmp/thor_lib_path.txt 2>/dev/null || true)"
-          nohup env FRIDA_SCRIPT="$FRIDA_SCRIPT" FRIDA_MODE="$TRACE_MODE" /tmp/fvenv/bin/python run_frida.py > "$RAW_LOG" 2>&1 < /dev/null &
+          echo "META|trace_attempt begin mode=$TRACE_MODE host_mode=$HOST_MODE thor_lib=$(cat /tmp/thor_lib_path.txt 2>/dev/null || true)"
+          nohup env FRIDA_SCRIPT="$FRIDA_SCRIPT" FRIDA_MODE="$HOST_MODE" ATTACH_PID="$(adb shell pidof "$TARGET_PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)" /tmp/fvenv/bin/python run_frida.py > "$RAW_LOG" 2>&1 < /dev/null &
           echo $! > /tmp/frida.pid
           ready=0
           for i in $(seq 1 90); do

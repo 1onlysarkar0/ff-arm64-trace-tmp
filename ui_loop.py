@@ -328,15 +328,21 @@ def main():
             continue
 
         # App is alive. Ensure it is foreground; refocus (never force-stop) if not.
-        if not app_foreground:
+        # Software TCG/SystemUI can report mCurrentFocus=null even while the game
+        # Activity is alive and rendering, so do not block automation forever on it.
+        focus_unknown = ("mcurrentfocus=null" in cur) or (current.strip() in ("-", ""))
+        if (not app_foreground) and (not focus_unknown):
             if time.time() - last_refocus >= 8.0:
                 refocus_app()
                 last_refocus = time.time()
             time.sleep(POLL)
             loop_i += 1
             continue
+        if focus_unknown and (not app_foreground) and time.time() - last_refocus >= 10.0:
+            refocus_app()
+            last_refocus = time.time()
 
-        # App foreground: check stop condition and tap.
+        # App foreground/focus-unknown: check stop condition and tap.
         ok = False
         detail = ""
         if loop_i % 12 == 0:
