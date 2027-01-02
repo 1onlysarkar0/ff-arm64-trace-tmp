@@ -122,6 +122,7 @@ jobs:
               "hw.gpu.enabled": "yes",
               "hw.gpu.mode": "swiftshader_indirect",
               "hw.cpu.ncore": "2",
+              "hw.sdCard": "no",
           }
           lines = open(p).read().splitlines()
           out = []
@@ -240,11 +241,12 @@ jobs:
         shell: bash
         run: |
           set +x
+          set +e
           INSTALL_OK=0
           for ATTEMPT in 1 2 3; do
             echo "META|install_attempt=$ATTEMPT"
             adb wait-for-device >/dev/null 2>&1 || true
-            perl -e 'alarm shift; exec @ARGV' 420 adb install-multiple -r -t --no-streaming apks/base.apk apks/split_config.arm64_v8a.apk apks/split_asset_pack_install_time.apk > /tmp/install.log 2>&1
+            perl -e 'alarm shift; exec @ARGV' 300 adb install-multiple -r -t --no-streaming apks/base.apk apks/split_config.arm64_v8a.apk apks/split_asset_pack_install_time.apk > /tmp/install.log 2>&1
             IRC=$?
             tail -8 /tmp/install.log || true
             PM=$(adb shell pm path com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)
@@ -257,6 +259,9 @@ jobs:
           echo "META|pm_path=$PM install_ok=$INSTALL_OK"
           if [ "$INSTALL_OK" != "1" ] || [ -z "$PM" ]; then
             echo "META|install_failed"
+            echo "META|install_log_tail_begin"
+            tail -120 /tmp/install.log 2>/dev/null | cut -c1-500 || true
+            echo "META|install_log_tail_end"
             exit 1
           fi
           AUID=$(adb shell dumpsys package com.dts.freefiremax 2>/dev/null | grep -m1 userId= | sed 's/.*userId=//' | tr -d '\r ' || true)
