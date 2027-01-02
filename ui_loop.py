@@ -286,6 +286,7 @@ def main():
             return 0
 
         current, foc_app, app_foreground, app_dialog, is_anr = focus_state()
+        cur = current.lower()
 
         # Focus lines only when they change.
         foc_line = current + " ; " + foc_app

@@ -431,6 +431,7 @@ jobs:
           fi
 
       - name: No-Frida prelaunch app
+        if: ${{ env.FRIDA_RUN_MODE != 'attach_early' }}
         shell: bash
         run: |
           set +x
@@ -685,7 +686,7 @@ jobs:
           set +x
           export ADB=adb
           export RAW_LOG
-          export TARGET_COMPONENT="$(cat /tmp/component.txt 2>/dev/null || true)"
+          export TARGET_COMPONENT="$(cat /tmp/component.txt 2>/dev/null || echo com.dts.freefiremax/com.dts.freefireth.FFMainActivity)"
           if [ -f /tmp/ui.pid ]; then
             UIPID=$(cat /tmp/ui.pid 2>/dev/null || true)
             if [ -n "$UIPID" ] && kill -0 "$UIPID" 2>/dev/null; then
@@ -694,11 +695,12 @@ jobs:
               while kill -0 "$UIPID" 2>/dev/null; do sleep 2; done
               echo "META|ui_loop_finished pid=$UIPID"
             else
-              echo "META|ui_loop_already_exited pid=$UIPID"
+              echo "META|ui_loop_already_exited pid=$UIPID restarting_fresh"
+              python3 ui_loop.py >> /tmp/ui.log 2>&1 || true
             fi
           else
             echo "META|ui_loop_missing running_now"
-            python3 ui_loop.py || true
+            python3 ui_loop.py >> /tmp/ui.log 2>&1 || true
           fi
           echo "META|after_ui_app_pid=$(adb shell pidof com.dts.freefiremax 2>/dev/null | tr -d '\r' || true)"
           echo "META|ui_log_stop_lines:"
