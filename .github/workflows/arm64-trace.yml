@@ -149,7 +149,7 @@ jobs:
         run: |
           set +x
           "$ANDROID_HOME/emulator/emulator" -avd ffarm64 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
-            -no-sdcard -accel off -gpu swiftshader_indirect -memory 3072 -cores 2 -camera-back none -camera-front none > /tmp/emulator.log 2>&1 &
+            -accel off -gpu swiftshader_indirect -memory 3072 -cores 2 -camera-back none -camera-front none > /tmp/emulator.log 2>&1 &
           EMU_PID=$!
           echo "$EMU_PID" > /tmp/emu.pid
           BOOTED=0
