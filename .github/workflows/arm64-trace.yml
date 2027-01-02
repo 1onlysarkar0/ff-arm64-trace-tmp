@@ -13,7 +13,7 @@ jobs:
     env:
       TARGET_PKG: com.dts.freefiremax
       RAW_LOG: /tmp/frida_raw.log
-      FRIDA_RUN_MODE: attach_existing
+      FRIDA_RUN_MODE: spawn
     steps:
       - name: Print arch / hardware
         shell: bash
